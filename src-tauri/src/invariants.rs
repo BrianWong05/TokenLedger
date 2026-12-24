@@ -327,6 +327,7 @@ fn build_goose(base: &Path) {
          INSERT INTO schema_version VALUES (15);
          CREATE TABLE sessions (
              id TEXT PRIMARY KEY,
+             provider_name TEXT,
              working_dir TEXT,
              created_at TEXT,
              updated_at TEXT,
