@@ -939,6 +939,53 @@ fn hermetic_seventeen_source_partition_invariants() {
         .any(|window| window == b"COPILOT_PRIVATE_PROMPT_MARKER"));
 }
 
+/// A Scan runs every minute for as long as the app does, so one that finds
+/// nothing new must cost no write. The stores are in WAL mode, as most of these
+/// tools keep them: opening one to read it rewrites the `-shm` file beside it,
+/// which is this app's own visit and not new usage.
+#[test]
+fn a_scan_that_finds_nothing_new_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    build_copilot(base);
+    build_hermes(base);
+    build_goose(base);
+    build_opencode(base);
+    build_kilo(base);
+    build_zed(base);
+    let stores = [
+        ("copilot", "copilot/session-store.db"),
+        ("hermes", "hermes/state.db"),
+        ("goose", "goose/sessions.db"),
+        ("opencode", "opencode/opencode.db"),
+        ("kilo", "kilo/kilo.db"),
+        ("zed", "zed/threads/threads.db"),
+    ];
+    let mut roots = SourceRoots::at(base);
+    for (source, store) in stores {
+        let path = base.join(store);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .unwrap();
+        roots = roots.with_source_path(source, path);
+    }
+
+    let mut conn = open_db(&base.join("ledger.db")).unwrap();
+    let first = run_scan(&mut conn, &roots);
+    for (source, _) in stores {
+        let status = first.sources.iter().find(|s| s.source == source).unwrap();
+        assert!(status.events_inserted > 0, "{status:?}");
+        assert!(status.error.is_none(), "{status:?}");
+    }
+    // The first read left an empty `-wal` beside each store; the second notes it.
+    run_scan(&mut conn, &roots);
+
+    let settled = conn.total_changes();
+    run_scan(&mut conn, &roots);
+    assert_eq!(conn.total_changes(), settled);
+}
+
 // (source, total tokens, requests) per Source — a stable-totals fingerprint.
 fn source_totals(conn: &Connection) -> Vec<(String, i64, i64)> {
     let mut stmt = conn

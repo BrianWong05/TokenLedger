@@ -150,16 +150,16 @@ pub(crate) fn file_state_of(path: &Path) -> FileState {
     }
 }
 
+/// The database and its write-ahead log: every commit changes one of the two.
+/// The `-shm` file beside them is left out. It holds no usage, and opening the
+/// database rewrites it, so a scan that watched it would find news every time.
 pub(crate) fn sqlite_file_states(
     path: &Path,
     parser_version: i64,
-) -> [(PathBuf, FileState); 3] {
-    let sidecar = |suffix: &str| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    [path.to_path_buf(), sidecar("-wal"), sidecar("-shm")].map(|path| {
+) -> [(PathBuf, FileState); 2] {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    [path.to_path_buf(), PathBuf::from(wal)].map(|path| {
         let mut state = file_state_of(&path);
         state.byte_offset = parser_version;
         (path, state)
