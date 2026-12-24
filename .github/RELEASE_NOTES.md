@@ -1,9 +1,14 @@
 ## Install
 
 **macOS** (Apple Silicon) — download the `.dmg`, open it, drag TokenLedger to Applications.
-It is not notarized yet, so the first launch shows "TokenLedger is damaged and can't be
-opened": **right-click the app → Open → Open**. That path is Gatekeeper's deliberate
-escape hatch, and it is only needed once. Notarization is planned.
+It is not notarized yet, so the first launch stops at "Apple could not verify “TokenLedger”
+is free of malware": click **Done**, not Move to Trash. Then open **System Settings →
+Privacy & Security**, scroll down to Security, click **Open Anyway**, confirm with **Open
+Anyway** again and enter an administrator's password. It is only needed once. If Open
+Anyway is not there, open TokenLedger once more: it shows for about an hour after each try.
+macOS 14 and earlier word the warning differently and have no Done button: close it without
+moving the app to the Trash, then right-click the app and choose **Open → Open**.
+Notarization is planned.
 
 **Windows** — download the `-setup.exe`. It is not code-signed yet, so SmartScreen
 will show "Windows protected your PC": click **More info → Run anyway**. Signing is
