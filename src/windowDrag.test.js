@@ -36,6 +36,7 @@ describe('dialog headers are drag regions', () => {
     'src/overview/CostBreakdownModal.tsx',
     'src/pricing/OverrideEditor.tsx',
     'src/overview/ModelBreakdownModal.tsx',
+    'src/settings/FirstRunDialog.tsx',
   ];
 
   // The backdrop hides the shell's own handles, so it re-exposes the title-bar

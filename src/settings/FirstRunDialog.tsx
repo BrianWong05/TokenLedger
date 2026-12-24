@@ -3,6 +3,11 @@
 // gives an inline opt-out (ADR-0005). OK persists the choice through the context
 // and enrolls/unenrolls accordingly.
 import { useState } from 'react';
+// The dialog's own stylesheet. It rides with the component, not with the
+// Settings page — a first launch shows this before anyone opens Settings, and
+// got raw unstyled markup below the page when only the lazy SettingsPage chunk
+// imported it.
+import './settings.css';
 import { useT } from '../lib/i18n';
 import { Mark } from '../lib/Mark';
 import { useSettings } from './SettingsContext';
@@ -21,6 +26,7 @@ export default function FirstRunDialog() {
 
   return (
     <div className="set-firstrun-backdrop">
+      <span className="tl-modal-dragstrip" aria-hidden="true" data-tauri-drag-region />
       <div className="set-firstrun" role="dialog" aria-modal="true" aria-labelledby="set-firstrun-title">
         <span className="set-firstrun-icon" aria-hidden="true">
           <Mark size={20} />
