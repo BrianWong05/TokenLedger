@@ -84,8 +84,9 @@ Two things worth knowing before you install:
   home. Coding tools run inside WSL write to the Linux home instead, so a
   WSL-only setup shows an empty ledger.
 - **The Menu Bar Extra is how you get back to the app.** Closing the window
-  leaves TokenLedger running so it keeps capturing; on a Linux desktop with no
-  system tray at all, that resident presence has nowhere to live.
+  leaves TokenLedger running so it keeps capturing (on macOS the Dock icon
+  reopens it too); on a Linux desktop with no system tray at all, that resident
+  presence has nowhere to live.
 
 ## Claude Limits without a live check
 
