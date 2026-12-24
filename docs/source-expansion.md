@@ -66,12 +66,19 @@ After the catalog, add these proven roots to existing Sources:
   scanned. The CLI transcripts share the Claude-Code shape and its usage rule;
   `~/.qoder-cli` carries no token usage today and is scanned quietly until it
   does.
-- GitHub Copilot CLI: schema versions 6–8 of
+- GitHub Copilot CLI: schema versions 6–11 of
   `$COPILOT_HOME/session-store.db` (falling back to
   `~/.copilot/session-store.db`), privately validated 2026-08-13 (v6) and
   2026-10-17 (v8, CLI 1.0.88, whose migrations only add columns the reader
-  ignores). IDE and cloud Artifacts remain independently evidence-gated under
-  ADR-0025.
+  ignores). Versions 9–11 rest on the statements in the published CLI (1.0.106
+  to 1.0.129) and on a v11 store that CLI 1.0.129 wrote in a virtual machine
+  against a local stand-in model (2026-12-24): its Records carry the tokens the
+  CLI itself reports. They still await a private Artifact. Since 1.0.112 the CLI
+  can rebuild rows from old session logs; the ones a live row covers are left
+  out, by the CLI's own rule. If the store is deleted and rebuilt that way, its
+  Requests come back under new row ids: the Ledger counts them again or, where a
+  Session had the same id before, replaces that Record. IDE and cloud Artifacts
+  remain independently evidence-gated under ADR-0025.
 
 `~/.claude/transcripts` remains evidence-gated because other programs can write
 Claude-shaped records there; it must not be attributed to Claude until origin
