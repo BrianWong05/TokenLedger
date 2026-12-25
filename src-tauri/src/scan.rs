@@ -259,8 +259,9 @@ impl SourceRoots {
         {
             return vec![root.join(catalog_suffix("goose", "root"))];
         }
-        // Catalog order is scan order: Goose's current per-platform directory is
-        // listed before the pre-1.10 `.local/share/goose/sessions` it replaced.
+        // Catalog order is scan order. Goose keeps its Sessions in
+        // `.local/share/goose/sessions` on macOS as on Linux; the Library
+        // directory listed before it is one more place to look.
         let mut out = Vec::new();
         for artifact in default_artifacts_on_platform("goose", platform) {
             if let Some(path) = artifact.path.as_deref() {
@@ -1056,8 +1057,8 @@ mod tests {
                 ("antigravity", "conversations", ".gemini/antigravity/conversations"),
                 ("antigravity", "ide-conversations", ".gemini/antigravity-ide/conversations"),
                 ("antigravity", "cli-conversations", ".gemini/antigravity-cli/conversations"),
-                // Catalog order is scan order: the current per-platform directory
-                // precedes the pre-1.10 `.local/share` path it replaced.
+                // Catalog order is scan order: the per-platform directories precede
+                // the `.local/share` one that Goose uses on macOS and Linux.
                 ("goose", "sessions-macos", "Library/Application Support/Block/goose/data/sessions"),
                 ("goose", "sessions-windows", "AppData/Roaming/Block/goose/data/sessions"),
                 ("goose", "sessions", ".local/share/goose/sessions"),
@@ -1192,7 +1193,7 @@ mod tests {
         assert_eq!(
             goose.artifacts[2].path.as_deref(),
             Some(".local/share/goose/sessions"),
-            "the pre-1.10 path is scanned last, after the current per-platform one"
+            "the directory Goose uses on macOS and Linux comes after the per-platform ones"
         );
         assert_eq!(
             goose.artifacts[3].environment.as_deref(),

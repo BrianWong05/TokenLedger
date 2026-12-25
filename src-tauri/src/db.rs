@@ -257,7 +257,7 @@ CREATE TABLE IF NOT EXISTS source_sessions (
 );
 PRAGMA user_version = 10;";
 
-// Unreadable Artifacts per Source (ADR-0017): count + latest mtime, upserted
+// Unreadable Artifacts per Source (ADR-0017): count + latest mtime, checked
 // by every scan for every scanned Source. Persisted (not held in memory) so
 // the ≥ floor marker is honest from launch, before the first scan of a run —
 // metadata only, never content, per ADR-0011. No BEGIN/COMMIT: migrate() wraps.
@@ -1499,14 +1499,18 @@ pub fn source_session_ids(conn: &Connection, source: &str) -> rusqlite::Result<V
 
 /// Persist every scanned Source's Unreadable-Artifact state (ADR-0017),
 /// zero counts included so a Source whose Artifacts become readable stops
-/// marking. Written by every scan; read back for the ≥ floor marker.
+/// marking. Checked by every scan, written only when it changed; read back for
+/// the ≥ floor marker.
 pub fn record_unreadable(
     conn: &Connection,
     statuses: &[crate::types::SourceStatus],
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
-        "INSERT OR REPLACE INTO unreadable_artifacts (source, count, max_mtime) \
-         VALUES (?1, ?2, ?3)",
+        "INSERT INTO unreadable_artifacts (source, count, max_mtime) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(source) DO UPDATE SET \
+           count = excluded.count, max_mtime = excluded.max_mtime \
+         WHERE (count, max_mtime) IS NOT (excluded.count, excluded.max_mtime)",
     )?;
     // The discovery is also the withdrawal (spec: completeness corrections take
     // effect on the next evaluation). An unreadable Artifact could hold usage as
@@ -1627,6 +1631,10 @@ mod tests {
                 unreadable_max_mtime: Some(1_000),
             }]
         );
+
+        // Fewer of them, the newest one still there.
+        record_unreadable(&conn, &[status("antigravity", 99, Some(1_000))]).unwrap();
+        assert_eq!(load_unreadable(&conn)[0].artifacts_unreadable, 99);
 
         record_unreadable(&conn, &[status("antigravity", 0, None)]).unwrap();
         assert_eq!(load_unreadable(&conn), vec![]);

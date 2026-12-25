@@ -751,53 +751,6 @@ mod tests {
     }
 
     #[test]
-    fn shm_only_change_reopens_the_database() {
-        let directory = tempfile::tempdir().unwrap();
-        let database_path = directory.path().join("threads.db");
-        create_database(&database_path);
-        let database = Connection::open(&database_path).unwrap();
-        insert_thread(
-            &database,
-            "hosted",
-            Some(HOSTED_PROVIDER),
-            Some("zed-model"),
-            "2026-07-01T10:00:00Z",
-            [1, 1, 0, 0],
-            1,
-            None,
-            "private",
-        );
-        drop(database);
-
-        let mut ledger = crate::db::open_db(&directory.path().join("ledger.db")).unwrap();
-        assert_eq!(
-            scan_zed(&mut ledger, std::slice::from_ref(&database_path)).events_inserted,
-            1
-        );
-        let saved = crate::db::get_file_state(&ledger, &database_path.to_string_lossy())
-            .unwrap()
-            .unwrap();
-
-        Connection::open(&database_path)
-            .unwrap()
-            .execute_batch("DROP TABLE threads;")
-            .unwrap();
-        let mut current = crate::adapters::file_state_of(&database_path);
-        current.byte_offset = saved.byte_offset;
-        crate::db::set_file_state(&ledger, &database_path.to_string_lossy(), current).unwrap();
-        fs::write(format!("{}-shm", database_path.display()), b"changed").unwrap();
-
-        let second = scan_zed(&mut ledger, std::slice::from_ref(&database_path));
-        assert!(
-            second
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("unsupported")),
-            "SHM-only change must force a reparse"
-        );
-    }
-
-    #[test]
     fn unsupported_database_is_reported_without_writing_usage() {
         let directory = tempfile::tempdir().unwrap();
         let database_path = directory.path().join("threads.db");

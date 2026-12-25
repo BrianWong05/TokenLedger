@@ -7,7 +7,7 @@ and estimated cost across the AI coding agents and assistants on your machine �
 **Kilo**, **Zed**, **pi**, **Oh My Pi**, **WorkBuddy**, **CodeBuddy**, and
 **Qoder** — by parsing each tool's local logs into a normalized SQLite ledger.
 
-**Status: 0.4.5.** Driven daily on macOS. Windows and Linux build and pass the
+**Status: 0.4.6.** Driven daily on macOS. Windows and Linux build and pass the
 full test suite in CI (run on demand), but have had no real-world use yet —
 expect rough edges there, and please report them.
 
@@ -74,7 +74,7 @@ one you take, it updates itself from then on.
 
 | Platform | Download | Before it runs |
 |---|---|---|
-| macOS (Apple Silicon) | `.dmg` | Not notarized yet: Gatekeeper says the app "is damaged and can't be opened" → **right-click the app → Open → Open** |
+| macOS (Apple Silicon) | `.dmg` | Not notarized yet: macOS says "Apple could not verify…" → **Done**, then **System Settings → Privacy & Security → Open Anyway** (macOS 14 and earlier: right-click the app → **Open → Open**) |
 | Windows | `-setup.exe` | Not code-signed yet: SmartScreen says "Windows protected your PC" → **More info → Run anyway** |
 | Linux | `.AppImage` | `chmod +x`, and the system tray needs `libayatana-appindicator3-1` (plus the AppIndicator extension on stock GNOME) |
 
@@ -84,8 +84,9 @@ Two things worth knowing before you install:
   home. Coding tools run inside WSL write to the Linux home instead, so a
   WSL-only setup shows an empty ledger.
 - **The Menu Bar Extra is how you get back to the app.** Closing the window
-  leaves TokenLedger running so it keeps capturing; on a Linux desktop with no
-  system tray at all, that resident presence has nowhere to live.
+  leaves TokenLedger running so it keeps capturing (on macOS the Dock icon
+  reopens it too); on a Linux desktop with no system tray at all, that resident
+  presence has nowhere to live.
 
 ## Claude Limits without a live check
 
@@ -173,7 +174,7 @@ asking Grok live, accepted deliberately
 | [Hermes](https://github.com/NousResearch/hermes-agent) | Nous Research's self-improving agent | `~/.hermes/state.db` (opened read-only) |
 | [Grok Build](https://github.com/xai-org/grok-build) | Coding agent harness and TUI | `$GROK_HOME/sessions/**/updates.jsonl` (fallback `~/.grok/sessions/**/updates.jsonl`), plus `$GROK_HOME/logs/unified.jsonl` for the credit-pool Limit |
 | [Google Antigravity](https://antigravity.google) | Google's agentic development platform | `~/.gemini/antigravity{,-cli}/conversations/*.db` |
-| [Goose](https://github.com/block/goose) | Block's local coding agent | `~/Library/Application Support/Block/goose/data/sessions/sessions.db` on macOS; `~/.local/share/goose/sessions/sessions.db` on Linux; `%APPDATA%\\Block\\goose\\data\\sessions\\sessions.db` on Windows; `$GOOSE_PATH_ROOT/data/sessions` when overridden (legacy `.jsonl` in the platform data directory) |
+| [Goose](https://github.com/block/goose) | Block's local coding agent | `~/.local/share/goose/sessions/sessions.db` on macOS and Linux; `%APPDATA%\\Block\\goose\\data\\sessions\\sessions.db` on Windows; `$GOOSE_PATH_ROOT/data/sessions` when overridden (legacy `.jsonl` in the platform data directory) |
 | [OpenCode](https://github.com/sst/opencode) | OpenCode CLI | `~/.local/share/opencode/opencode.db` (or `$OPENCODE_DB`), `opencode-<channel>.db`, and legacy `~/.local/share/opencode/storage` (or `$OPENCODE_DATA_DIR`) |
 | [Cline](https://cline.bot) | IDE and CLI coding agent | VS Code and editor-server task folders; `~/.cline/data/sessions/*.json` or `$CLINE_DATA_DIR/sessions/*.json` |
 | [Kilo](https://kilocode.ai) | Kilo Code CLI | `~/Library/Application Support/kilo/kilo.db` on macOS; `~/.local/share/kilo/kilo.db` on Linux; `%LOCALAPPDATA%\\kilo\\kilo.db` on Windows; `$KILO_DB` when overridden |
@@ -232,11 +233,15 @@ distort something in a way worth knowing before you trust a figure.
 - **Claude Code rolls worktrees up.** A git worktree is attributed to its parent
   repository rather than appearing as a project of its own.
 - **Goose has two supported storage shapes.** Modern `usage_ledger` rows are
-  one Usage Record each. Legacy `.jsonl` files expose only a session aggregate,
+  one Usage Record each, except those left to another agent's own log and the
+  second of two equal ones. Sessions of Goose 1.39 to 1.41 have only totals,
+  which stay at what the first Scan found until a newer Goose continues them.
+  Legacy `.jsonl` files expose only a session aggregate,
   so they become one Usage Record at the session timestamp with a null Model.
   Goose's cache-write bucket has no TTL, so TokenLedger books it as 5-minute
   Cache write; Goose's logged Cost is ignored and repriced from TokenLedger's
-  rates.
+  rates. What can be missing or count twice is listed in
+  `docs/source-evidence/goose.md`.
 - **Kilo and Zed book at Session granularity.** Their supported Artifacts
   prove Session totals but not a trustworthy timestamp for every Request, so
   each usage-bearing Session becomes one Usage Record at the Session's updated
@@ -262,8 +267,11 @@ in the supported platform roots. It never starts Goose, opens a remote
 service, authenticates, or reads Goose's raw request/response logs. The modern
 database exposes `usage_ledger` rows with timestamps and per-row Model values;
 legacy headers are read only from their first line and never retain conversation
-content. Missing Model, relative Project paths, and unsupported Context
-categories remain unavailable rather than being inferred.
+content. Requests that Goose hands to Claude Code, Codex, Gemini CLI, Copilot CLI
+or pi are left out, because those tools log the same Requests themselves. To tell
+them apart, TokenLedger looks up which provider wrote a reply and with how many
+tokens, never what it says. Missing Model, relative Project paths, and unsupported
+Context categories remain unavailable rather than being inferred.
 
 ## Cline
 

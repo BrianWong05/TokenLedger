@@ -909,12 +909,22 @@ pub fn run() {
         .build(app_context())
         .expect("error while building tauri application");
 
-    app.run(|_app, event| {
-        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+    app.run(|_app, event| match event {
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
             if should_prevent_exit(code) {
                 api.prevent_exit();
             }
         }
+        // The Dock icon clicked, or the app opened again, while it is already
+        // running. With no window visible macOS leaves the answer to us, and
+        // closing `main` destroyed it, so unhandled this looks like a frozen
+        // app. Whether macOS counted a visible window is not asked: that count
+        // includes the traypanel.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            let _ = tray::show_main(_app);
+        }
+        _ => {}
     });
 }
 

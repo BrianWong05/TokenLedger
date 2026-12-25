@@ -1030,6 +1030,11 @@ fn load_overrides_raw(conn: &Connection) -> rusqlite::Result<HashMap<String, Rat
     Ok(map)
 }
 
+/// Unordered on purpose. The resident Scan runs this once a minute, and an ORDER
+/// BY sorts every Usage Record, not just the distinct Models: past 2 MB SQLite
+/// does that in a temp file, which came to gigabytes of disk writes a day.
+const LEDGER_MODELS: &str = "SELECT DISTINCT model FROM events WHERE model IS NOT NULL";
+
 /// Models in the Ledger that resolve to no rate at all and have not been looked
 /// up yet this run — the trigger for re-reading the catalogs after a scan.
 /// An Overridden Model never appears: an Override IS a rate. Unattributed Usage
@@ -1049,8 +1054,7 @@ pub fn models_needing_lookup(
     if rates.prices.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt =
-        conn.prepare("SELECT DISTINCT model FROM events WHERE model IS NOT NULL ORDER BY model")?;
+    let mut stmt = conn.prepare(LEDGER_MODELS)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();
     for row in rows {
@@ -2211,6 +2215,21 @@ mod tests {
     fn publisher_targets_are_empty_for_an_empty_ledger() {
         let (_d, conn) = test_conn();
         assert!(ledger_publisher_targets(&conn, TIER_OPENROUTER).unwrap().is_empty());
+    }
+
+    // Read off the opcodes: EXPLAIN QUERY PLAN words a sort of every Usage Record
+    // and a set of the distinct Models alike, "USE TEMP B-TREE FOR DISTINCT".
+    #[test]
+    fn models_needing_lookup_never_sorts_the_usage_records() {
+        let (_d, conn) = test_conn();
+        let sorts = |sql: &str| {
+            let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+            let opcodes: Vec<String> =
+                stmt.query_map([], |r| r.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
+            opcodes.iter().any(|opcode| opcode == "SorterOpen")
+        };
+        assert!(!sorts(LEDGER_MODELS));
+        assert!(sorts(&format!("{LEDGER_MODELS} ORDER BY model")), "the check can see a sort");
     }
 
     #[test]
