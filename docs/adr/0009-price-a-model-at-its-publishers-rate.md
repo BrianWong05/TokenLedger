@@ -41,8 +41,13 @@ This is deliberately unlike the `CANONICAL` allowlist, which does the same job
 inside LiteLLM and needs a human to maintain it. Where a structural signal exists,
 prefer it.
 
-A publisher may list several tiers; the first, cheapest one is taken as the List
-Price rather than a premium `fast` variant.
+A publisher may list several tiers, and the List Price is its standard one: the
+entry that names no `service_tier`, and of several the one tagged with the vendor
+alone, `openai`, whatever stands before it. OpenAI lists its discounted
+`openai/flex` first, and taking the first entry booked eight Models in the
+maintainer's Ledger at half their List Price until December 2026. Where every tag
+says more than the vendor (`z-ai/fp8`, `z-ai/fast`), entries come cheapest first,
+and the first is the standard one rather than a premium `fast` variant.
 
 ## Why the merge is field-level
 

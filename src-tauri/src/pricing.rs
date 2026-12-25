@@ -255,6 +255,10 @@ fn openrouter_rows(json: &str) -> Vec<(String, Row)> {
 pub struct PublisherRate {
     pub model_id: String,
     pub publisher: String,
+    /// The endpoint the rate was read from, which says which tier it is. Not
+    /// optional: a cache written before it was recorded may hold Flex rates, so
+    /// it must not parse, and every rate in it is read again.
+    tag: String,
     #[serde(flatten)]
     rates: Row,
 }
@@ -281,20 +285,27 @@ struct PublisherLookup {
 /// maintenance as new labs appear.
 ///
 /// None when the publisher does not host the Model at all (Google does not serve
-/// Gemini here), or the payload is unusable. Hosts are listed cheapest-first and
-/// a publisher may offer several tiers, so the first match is taken: the
-/// standard tier, not a premium `fast` variant.
+/// Gemini here), or the payload is unusable. A publisher may offer several tiers,
+/// and the List Price is the standard one: the entry that names no `service_tier`,
+/// and of those the one tagged with the vendor alone. Where every tag carries more
+/// than the vendor (`z-ai/fp8`, `z-ai/fast`), hosts are listed cheapest-first, so
+/// the first is the standard tier and not a premium `fast` variant.
 fn publisher_rate(json: &str) -> Option<PublisherRate> {
     let root: serde_json::Value = serde_json::from_str(json).ok()?;
     let data = root.get("data")?;
     let model_id = data.get("id")?.as_str()?;
     let publisher = model_id.split('/').next()?;
 
-    for endpoint in data.get("endpoints")?.as_array()? {
-        let tag = endpoint.get("tag").and_then(|v| v.as_str()).unwrap_or_default();
-        if tag.split('/').next() != Some(publisher) {
-            continue;
-        }
+    let mut own: Vec<(&str, &serde_json::Value)> = data
+        .get("endpoints")?
+        .as_array()?
+        .iter()
+        .map(|e| (e.get("tag").and_then(|v| v.as_str()).unwrap_or_default(), e))
+        .filter(|(tag, _)| tag.split('/').next() == Some(publisher))
+        .collect();
+    own.sort_by_key(|(tag, e)| (!e["service_tier"].is_null(), *tag != publisher));
+
+    for (tag, endpoint) in own {
         let Some(pricing) = endpoint.get("pricing") else {
             continue;
         };
@@ -310,6 +321,7 @@ fn publisher_rate(json: &str) -> Option<PublisherRate> {
                 .and_then(|v| v.as_str())
                 .unwrap_or(publisher)
                 .to_string(),
+            tag: tag.to_string(),
             rates: Row {
                 input,
                 output,
@@ -1628,6 +1640,26 @@ mod tests {
       }
     }"#;
 
+    // A publisher that lists its discounted Flex tier ahead of its standard one,
+    // the way every OpenAI Model with both is listed.
+    const HOSTS_GPT: &str = r#"{
+      "data": {
+        "id": "openai/gpt-5.5",
+        "endpoints": [
+          { "provider_name": "OpenAI", "tag": "openai/flex",
+            "pricing": { "prompt": "0.0000025", "completion": "0.000015",
+                         "input_cache_read": "0.00000025" } },
+          { "provider_name": "Azure", "tag": "azure",
+            "pricing": { "prompt": "0.000005", "completion": "0.00003" } },
+          { "provider_name": "OpenAI", "tag": "openai",
+            "pricing": { "prompt": "0.000005", "completion": "0.00003",
+                         "input_cache_read": "0.0000005" } },
+          { "provider_name": "OpenAI", "tag": "openai/fast",
+            "pricing": { "prompt": "0.0000125", "completion": "0.000075" } }
+        ]
+      }
+    }"#;
+
     // Google does not host Gemini on this catalog — no endpoint tag matches.
     const HOSTS_NO_PUBLISHER: &str = r#"{
       "data": {
@@ -1651,6 +1683,38 @@ mod tests {
         assert_eq!(p.rates.cache_read, Some(2.6e-07));
         // Of two publisher endpoints, the standard (cheaper) one is the List Price.
         assert_ne!(p.rates.input, Some(2.1e-06));
+    }
+
+    #[test]
+    fn a_publishers_discounted_tier_is_not_its_list_price() {
+        let p = publisher_rate(HOSTS_GPT).unwrap();
+        assert_eq!(p.publisher, "OpenAI");
+        // Not the Flex half of it, listed first, and not the `fast` premium.
+        assert_eq!(p.rates.input, Some(5e-06));
+        assert_eq!(p.rates.output, Some(3e-05));
+        assert_eq!(p.rates.cache_read, Some(5e-07));
+    }
+
+    #[test]
+    fn a_tier_that_names_itself_is_not_the_list_price_whatever_its_tag() {
+        // No tag is the vendor's plain one here, and the discounted tier is first.
+        let listing = HOSTS_GLM.replace(
+            r#"{ "provider_name": "Z.AI", "tag": "z-ai/fp8","#,
+            r#"{ "provider_name": "Z.AI", "tag": "z-ai/flex", "service_tier": "flex",
+                 "pricing": { "prompt": "0.0000007", "completion": "0.0000022" } },
+               { "provider_name": "Z.AI", "tag": "z-ai/fp8", "service_tier": null,"#,
+        );
+        assert_eq!(publisher_rate(&listing).unwrap().rates.input, Some(1.4e-06));
+    }
+
+    #[test]
+    fn a_rate_cached_without_its_tier_is_read_again() {
+        // As 0.4.6 and earlier wrote it, when the first tier listed was taken: at
+        // Flex rates, and with nothing to tell it from a List Price.
+        let earlier = r#"{"openai/gpt-5.5":{"fetched_at":1,"rate":{"model_id":"openai/gpt-5.5",
+            "publisher":"OpenAI","input":2.5e-6,"output":1.5e-5,"cache_read":2.5e-7,
+            "cw5m":null,"cw1h":null}}}"#;
+        assert!(serde_json::from_str::<HashMap<String, PublisherLookup>>(earlier).is_err());
     }
 
     #[test]
@@ -1760,6 +1824,7 @@ mod tests {
             rate: hosted.then(|| PublisherRate {
                 model_id: model_id.to_string(),
                 publisher: "Lab".to_string(),
+                tag: "lab".to_string(),
                 rates: Row {
                     input: Some(1e-06),
                     output: Some(2e-06),
