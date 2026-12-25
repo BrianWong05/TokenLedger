@@ -215,6 +215,11 @@ impl SourceRoots {
         {
             push_unique_root(&mut out, root.join(suffix));
         }
+        // An archived Session keeps its log, in a folder beside the others. These
+        // come last: only the first root gives Limit Readings.
+        for root in out.clone() {
+            push_unique_root(&mut out, root.with_file_name("archived_sessions"));
+        }
         out
     }
 
@@ -1299,15 +1304,21 @@ mod tests {
             vec![
                 home.path().join(".codex/sessions"),
                 home.path().join("relocated-codex/sessions"),
+                home.path().join(".codex/archived_sessions"),
+                home.path().join("relocated-codex/archived_sessions"),
             ]
         );
+        let default = vec![
+            home.path().join(".codex/sessions"),
+            home.path().join(".codex/archived_sessions"),
+        ];
         assert_eq!(
             SourceRoots::at(home.path()).with_env("CODEX_HOME", OsStr::new("  ")).codex_session_roots(),
-            vec![home.path().join(".codex/sessions")]
+            default
         );
         assert_eq!(
             SourceRoots::at(home.path()).with_env("CODEX_HOME", home.path().join(".codex").as_os_str()).codex_session_roots(),
-            vec![home.path().join(".codex/sessions")]
+            default
         );
     }
 

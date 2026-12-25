@@ -1,11 +1,13 @@
 use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::Value;
 
+use super::codex_repair::{logs_of_old_records, repair};
 use super::ctx::{self, est};
-use super::{find_jsonl_by_file_identity, unchanged};
+use super::{find_files_by_identity, unchanged};
 use crate::db;
 use crate::limits_artifact::window_key;
 use crate::time::iso_to_epoch;
@@ -13,6 +15,9 @@ use crate::types::{
     FileState, LimitReading, ModelScope, ReadingProvenance, SourceScanResult, UsageEvent,
 };
 
+/// Stays 1. Versions 0.2.0 to 0.4.6 delete and book anew whatever they find under
+/// another number, and with it the Requests that only the Ledger still holds
+/// (ADR-0028). To have every log read again, clear the scan state instead.
 const PARSER_VERSION: i64 = 1;
 
 /// One `rate_limits` slot, with the block's own identity and plan beside it →
@@ -103,37 +108,91 @@ fn evidence(limit_id: &str, window_minutes: i64, source_order: i64) -> ReadingPr
     }
 }
 
-/// Scan all `*.jsonl` rollout files under the ordered Session roots.
+/// A rollout file, plain or packed: Codex compresses a log left idle for a week
+/// and unpacks it again to go on with the Session.
+fn is_rollout(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+fn is_packed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// The Session a rollout belongs to: its file name, however the file is packed.
+pub(super) fn session_of(path: &Path) -> String {
+    let plain = if is_packed(path) { path.with_extension("") } else { path.to_path_buf() };
+    plain.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+pub(super) fn open_rollout(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let file = std::fs::File::open(path)?;
+    Ok(if is_packed(path) {
+        Box::new(BufReader::new(zstd::Decoder::new(file)?))
+    } else {
+        Box::new(BufReader::new(file))
+    })
+}
+
+/// Scan all rollout files under the ordered Session roots.
 /// Missing directories → zero events, no error. Only the default root donates
 /// Limit Readings; later roots donate Usage and Context only.
 pub fn scan_codex(conn: &mut Connection, session_roots: &[PathBuf]) -> SourceScanResult {
     let mut result = SourceScanResult::default();
     let mut aliases = Vec::new();
     let mut seen = HashSet::new();
-    let mut winners = HashSet::new();
-    for (index, root) in session_roots.iter().enumerate() {
+    let mut rollouts = Vec::new();
+    let named = match logs_of_old_records(conn) {
+        Ok(logs) => logs,
+        Err(e) => {
+            result.error = Some(e.to_string());
+            return result;
+        }
+    };
+    for (index, root) in session_roots.iter().chain(&named).enumerate() {
         let mut files = Vec::new();
-        find_jsonl_by_file_identity(root, &mut files, &mut aliases, &mut seen);
-        // Every physical copy of a session is read, never just the first root's:
-        // same-stem copies mint the same dedup_key (`codex:{stem}:{offset}`), so
-        // Usage dedupes on content and not on root order, and the session-scoped
-        // Context clear in `scan_file` keeps ctx_tools single. Electing one copy
-        // by root position instead would let the frozen copy a `cp -a ~/.codex`
-        // leaves behind shadow the live session for good.
+        find_files_by_identity(root, is_rollout, &mut files, &mut aliases, &mut seen);
         for path in files {
-            winners.insert(path.clone());
-            match scan_file(conn, &path, index == 0) {
-                Ok((inserted, skipped, readings)) => {
-                    result.events_inserted += inserted;
-                    result.lines_skipped += skipped;
-                    result.limit_readings += readings;
-                }
-                Err(e) => result.error = Some(e),
+            // Packing and unpacking both leave the two files side by side for a
+            // moment. Codex then goes by the plain one, and so does the scan.
+            if !(is_packed(&path) && path.with_extension("").is_file()) {
+                rollouts.push((path, index));
             }
         }
     }
-    for path in aliases {
-        if winners.contains(&path) {
+    // The log read last gives a Session's tool calls. So that is the one Codex wrote
+    // last and, of two alike, not the one that only old Records name.
+    rollouts.sort_by_cached_key(|(path, root)| {
+        let written = path.metadata().and_then(|m| m.modified()).ok();
+        (session_of(path), written, *root < session_roots.len())
+    });
+    let winners: HashSet<&Path> = rollouts.iter().map(|(path, _)| path.as_path()).collect();
+    match repair(conn, &winners) {
+        // The Overview asks again only when a scan has news.
+        Ok(repaired) => result.events_inserted += u64::from(repaired),
+        Err(e) => {
+            result.error = Some(format!("earlier Records could not be repaired: {e}"));
+            return result;
+        }
+    }
+    // Every physical copy of a session is read, never just the first root's:
+    // same-stem copies mint the same dedup_key (see `request_key`), so
+    // Usage dedupes on content and not on root order, and the session-scoped
+    // Context clear in `scan_file` keeps ctx_tools single. Electing one copy
+    // by root position instead would let the frozen copy a `cp -a ~/.codex`
+    // leaves behind shadow the live session for good.
+    for (path, root) in &rollouts {
+        match scan_file(conn, path, *root == 0) {
+            Ok((inserted, skipped, readings)) => {
+                result.events_inserted += inserted;
+                result.lines_skipped += skipped;
+                result.limit_readings += readings;
+            }
+            Err(e) => result.error = Some(e),
+        }
+    }
+    for path in &aliases {
+        if winners.contains(path.as_path()) {
             continue;
         }
         let source_file = path.to_string_lossy();
@@ -146,15 +205,43 @@ pub fn scan_codex(conn: &mut Connection, session_roots: &[PathBuf]) -> SourceSca
     result
 }
 
-struct ParsedCodexFile {
-    events: Vec<UsageEvent>,
+pub(super) struct ParsedCodexFile {
+    pub(super) events: Vec<UsageEvent>,
     tool_rows: Vec<(String, i64, i64, i64)>,
     readings: Vec<LimitReading>,
     skipped: u64,
 }
 
+/// A Request's name: the running total it brought its Session to. Codex rewrites
+/// its logs, cuts them down and packs them, so a line's position names nothing;
+/// the total moves with every Request the log counts and is copied along
+/// unchanged (ADR-0028).
+pub(super) fn request_key(session: &str, [input, cached, output]: Tokens) -> String {
+    format!("codex-total:{session}:{input}/{cached}/{output}")
+}
+
+/// Input, cached and output tokens the way Codex counts them: the cached ones
+/// are part of the input.
+pub(super) type Tokens = [i64; 3];
+
+pub(super) fn tokens(usage: &Value) -> Tokens {
+    ["input_tokens", "cached_input_tokens", "output_tokens"]
+        .map(|name| usage.get(name).and_then(|x| x.as_i64()).unwrap_or(0))
+}
+
+/// When a UUIDv7 was minted, in milliseconds. None for any other id.
+fn minted_at(id: &str) -> Option<i64> {
+    let millis = [id.get(..8)?, id.get(9..13)?].concat();
+    let is_v7 = id.len() == 36 && id.as_bytes()[14] == b'7';
+    is_v7.then(|| i64::from_str_radix(&millis, 16).ok())?
+}
+
 // Pure parse core (no Connection): codex re-parses each changed file in full.
-fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile {
+pub(super) fn parse_file(
+    mut log: impl BufRead,
+    session: &str,
+    path_str: &str,
+) -> std::io::Result<ParsedCodexFile> {
     let mut tool_rows: Vec<(String, i64, i64, i64)> = Vec::new();
     let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
@@ -165,13 +252,22 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
     let mut cwd: Option<String> = None;
     // Forked and subagent rollouts replay their parent's history under rewritten
     // envelope timestamps (#104). Advance the cumulative counters through that
-    // prefix, but emit nothing until the child's own turn_context begins.
+    // prefix, but emit nothing until the child's own first turn. The parent's
+    // turns are replayed too, so a `turn_context` alone does not end it: a turn's
+    // id says when it was minted, and a replayed one is older than the child.
     let mut replay = false;
     let mut started = false;
-    // Previous cumulative snapshot (raw, unclamped).
-    let mut prev_input: i64 = 0;
-    let mut prev_cached: i64 = 0;
-    let mut prev_output: i64 = 0;
+    let mut born: Option<i64> = None;
+    // Previous cumulative snapshot (raw, unclamped), and what stood beside it.
+    let mut prev: Tokens = [0; 3];
+    let mut prev_own: Option<Value> = None;
+    // Whether that total is this Session's own. Only then is all that came on top of
+    // it the Session's, too. One whose log names no other begins with nothing used.
+    let mut own_past = false;
+    // Whether the first total may be that of another log, from which this one goes
+    // on. A response of its own is known by the record before it.
+    let mut takes_over = false;
+    let mut recorded: Option<Tokens> = None;
     let mut prev_reasoning: i64 = 0;
     let mut prev_cache_write: i64 = 0;
     // Running composition for context attribution (est. tokens, bytes/4).
@@ -183,14 +279,19 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
     let mut reas_est: i64 = 0;
 
     let mut offset: usize = 0;
-    for line in content.split_inclusive('\n') {
+    let mut line = Vec::new();
+    loop {
         let line_offset = offset;
-        offset += line.len();
-        let trimmed = line.trim();
+        line.clear();
+        offset += log.read_until(b'\n', &mut line)?;
+        if offset == line_offset {
+            break;
+        }
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let v: Value = match serde_json::from_str(trimmed) {
+        let v: Value = match serde_json::from_slice(trimmed) {
             Ok(v) => v,
             Err(_) => {
                 skipped += 1;
@@ -207,16 +308,37 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                     replay |= v.pointer("/payload/forked_from_id").is_some_and(|f| !f.is_null())
                         || v.pointer("/payload/parent_thread_id").is_some_and(|p| !p.is_null())
                         || v.pointer("/payload/thread_source").and_then(|s| s.as_str())
-                            == Some("subagent");
+                            == Some("subagent")
+                        // All that Codex 0.119 to 0.128 say of a subagent that was
+                        // given only the last turns of its parent.
+                        || v.pointer("/payload/source/subagent/thread_spawn").is_some();
+                }
+                // The first is the log's own; a replay brings the parent's along.
+                if born.is_none() {
+                    born = v.pointer("/payload/id").and_then(|i| i.as_str()).and_then(minted_at);
+                    let goes_on = v.pointer("/payload/history_base").is_some_and(|b| !b.is_null());
+                    own_past = !replay && !goes_on;
+                    // Builds before 0.153 write no `token_usage_record` to go by.
+                    let build = v.pointer("/payload/cli_version").and_then(|c| c.as_str());
+                    let mut build =
+                        build.unwrap_or("").split('.').map_while(|n| n.parse::<u32>().ok());
+                    takes_over = goes_on && (build.next(), build.next()) >= (Some(0), Some(153));
                 }
             }
+            "token_usage_record" => recorded = v.pointer("/payload/usage").map(tokens),
             "turn_context" => {
                 if let Some(m) = v.pointer("/payload/model").and_then(|m| m.as_str()) {
                     model = (!m.trim().is_empty() && !m.eq_ignore_ascii_case("unknown"))
                         .then(|| m.to_string());
                 }
                 started = true;
-                replay = false;
+                // Without the two ids the first turn has to do, as it always did.
+                let turn = v.pointer("/payload/turn_id").and_then(|t| t.as_str());
+                if let (true, Some(born), Some(turn)) = (replay, born, turn) {
+                    replay = minted_at(turn).is_none_or(|at| at < born);
+                } else {
+                    replay = false;
+                }
             }
             "response_item" => {
                 let payload = match v.get("payload") {
@@ -250,7 +372,9 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                                 .cloned()
                                 .unwrap_or_else(|| "unknown".to_string())
                         };
-                        tool_rows.push((name, est(bytes), if is_call { 1 } else { 0 }, ts));
+                        if !replay {
+                            tool_rows.push((name, est(bytes), if is_call { 1 } else { 0 }, ts));
+                        }
                     }
                     Some("reasoning") => reas_est += est(bytes),
                     _ => {}
@@ -321,28 +445,47 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                     Some(u) => u,
                     None => continue,
                 };
-                let cur_input = usage.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
-                let cur_cached = usage
-                    .get("cached_input_tokens")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(0);
-                let cur_output = usage.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                let running = tokens(usage);
+                // What the Request used by Codex's own account, beside the total. A
+                // response that broke off moves the total alone (Codex 0.163 and
+                // later): beside it stands what stood beside the total before, or
+                // nothing.
+                let own = info.get("last_token_usage");
+                let told = own != prev_own.as_ref()
+                    && (!own_past || own.map(tokens) != Some([0; 3]));
+                prev_own = own.cloned();
+                let own = own.filter(|_| told);
+                // The same total again is the same Request again. prev_reasoning is
+                // intentionally NOT advanced before this skip: where steps are
+                // measured, a reasoning-only advance on a skipped line rides along
+                // with the next token-bearing event instead of being lost.
+                if running == prev {
+                    continue;
+                }
                 // Cumulative like the rest, but Option: an absent field is this
                 // build reporting no cache writes, never a measured zero. Held as
                 // Option so prev_cache_write tracks only snapshots that carried a
                 // figure — a field that vanishes and returns then books its true
                 // increment instead of its whole cumulative total a second time.
                 // (First appearance books the running total on one event, exactly
-                // as prev_input does from 0 at the head of a Session.)
-                let cur_cache_write = usage
-                    .get("cache_write_input_tokens")
-                    .and_then(|x| x.as_i64());
+                // as prev does from 0 at the head of a Session.)
+                let figure = |of: &Value, name: &str| of.get(name).and_then(|x| x.as_i64());
+                let cur_cache_write = figure(usage, "cache_write_input_tokens");
 
-                let d_input = (cur_input - prev_input).max(0);
-                let d_cached = (cur_cached - prev_cached).max(0);
-                let d_output = (cur_output - prev_output).max(0);
-                let d_cache_write =
-                    cur_cache_write.map_or(0, |cur| (cur - prev_cache_write).max(0));
+                // The step between two totals is the same figure nearly everywhere.
+                // But the first total of a log can hold a past that is not in it, and
+                // a counter can start over, so the step only stands in where Codex
+                // does not say what the Request used.
+                let used = |name: &str, step: i64| {
+                    own.map_or(step, |own| figure(own, name).unwrap_or(0)).max(0)
+                };
+                let d_input = used("input_tokens", running[0] - prev[0]);
+                let d_cached = used("cached_input_tokens", running[1] - prev[1]);
+                let d_output = used("output_tokens", running[2] - prev[2]);
+                let d_cache_write = used(
+                    "cache_write_input_tokens",
+                    cur_cache_write.map_or(0, |cur| cur - prev_cache_write),
+                );
 
                 // Containment is Codex's own: codex-rs maps both figures out of
                 // `input_tokens_details` (`cached_tokens` / `cache_write_tokens`),
@@ -353,45 +496,56 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                 // rejects the same contradiction, rather than clamp Input to 0 and
                 // book a prompt total the Source never reported. Not observed once
                 // in 33,467 local delta steps (TOKL-27). No prev has advanced yet,
-                // so the next trustworthy snapshot measures from the last
-                // trustworthy one and the step is dropped, not lost.
+                // so where steps are measured the next trustworthy snapshot measures
+                // from the last trustworthy one and the step is dropped, not lost.
                 if d_cached + d_cache_write > d_input {
                     skipped += 1;
                     continue;
                 }
 
-                prev_input = cur_input;
-                prev_cached = cur_cached;
-                prev_output = cur_output;
+                // Whatever else the total took has no line of its own: a turn taken
+                // back, which Codex leaves out when it rewrites a log, or a response
+                // it sampled again. It goes by the total it brought the Session to,
+                // so what was booked while its line was there is not booked twice.
+                let before = own.map_or(prev, |own| {
+                    let own = tokens(own);
+                    [0, 1, 2].map(|n| running[n] - own[n])
+                });
+                let unlisted = [0, 1, 2].map(|n| before[n] - prev[n]);
+                let has_unlisted = own_past
+                    && unlisted != [0; 3]
+                    && (0..=unlisted[0]).contains(&unlisted[1])
+                    && unlisted[2] >= 0;
+
+                // Codex takes over the total of the other log and the figure beside it,
+                // and writes them down even if the first response did not finish.
+                let taken_over = takes_over && own.map(tokens) != recorded;
+
+                prev = running;
+                own_past = !replay;
+                takes_over = false;
                 if let Some(cur) = cur_cache_write {
                     prev_cache_write = cur;
                 }
+                // reasoning_output_tokens is cumulative like the other fields.
+                // Absent field => this source/build doesn't report reasoning => None.
+                let reasoning = figure(usage, "reasoning_output_tokens").map(|cur| {
+                    let d = used("reasoning_output_tokens", cur - prev_reasoning);
+                    prev_reasoning = cur;
+                    d
+                });
 
                 // Keep the three prompt buckets mutually exclusive per ADR-0001.
                 let input = (d_input - d_cached - d_cache_write).max(0);
                 let cache_read = d_cached;
                 let cache_write = d_cache_write;
                 let output = d_output;
-                // Duplicate snapshots and degenerate rows produce an all-zero delta.
-                // prev_reasoning is intentionally NOT advanced before this skip: a
-                // reasoning-only advance on a skipped line rides along with the
-                // next token-bearing event instead of being lost.
+                // A total restated without a Request, as at the head of a cut log.
                 if input == 0 && cache_read == 0 && cache_write == 0 && output == 0 {
                     continue;
                 }
 
-                // reasoning_output_tokens is cumulative like the other fields.
-                // Absent field => this source/build doesn't report reasoning => None.
-                let reasoning = usage
-                    .get("reasoning_output_tokens")
-                    .and_then(|x| x.as_i64())
-                    .map(|cur| {
-                        let d = (cur - prev_reasoning).max(0);
-                        prev_reasoning = cur;
-                        d
-                    });
-
-                if replay {
+                if replay || taken_over {
                     continue;
                 }
 
@@ -422,8 +576,8 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                     crate::types::CtxTokens::default()
                 };
 
-                events.push(UsageEvent {
-                    dedup_key: format!("codex:{}:{}", file_stem, line_offset),
+                let request = UsageEvent {
+                    dedup_key: request_key(session, running),
                     source: "codex".to_string(),
                     timestamp: ts,
                     model: model.clone(),
@@ -438,16 +592,30 @@ fn parse_file(content: &str, file_stem: &str, path_str: &str) -> ParsedCodexFile
                     cache_write_5m_tokens: cache_write,
                     cache_write_1h_tokens: 0,
                     source_file: path_str.to_string(),
-                    session_id: Some(file_stem.to_string()),
+                    session_id: Some(session.to_string()),
                     reasoning_tokens: reasoning,
                     ctx,
-                });
+                };
+                if has_unlisted {
+                    let [input, cached, output] = unlisted;
+                    events.push(UsageEvent {
+                        dedup_key: request_key(session, before),
+                        input_tokens: input - cached,
+                        output_tokens: output,
+                        cache_read_tokens: cached,
+                        cache_write_5m_tokens: 0,
+                        reasoning_tokens: None,
+                        ctx: Default::default(),
+                        ..request.clone()
+                    });
+                }
+                events.push(request);
             }
             _ => {}
         }
     }
 
-    ParsedCodexFile { events, tool_rows, readings, skipped }
+    Ok(ParsedCodexFile { events, tool_rows, readings, skipped })
 }
 
 /// Returns (events_inserted, lines_skipped, limit_readings_written) for one file.
@@ -457,9 +625,6 @@ fn scan_file(
     include_limit_readings: bool,
 ) -> Result<(u64, u64, u64), String> {
     let path_str = path.to_string_lossy().to_string();
-    let parser_repair = db::get_file_state(conn, &path_str)
-        .map_err(|e| e.to_string())?
-        .is_some_and(|previous| previous.byte_offset != PARSER_VERSION);
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let size = meta.len() as i64;
     let mtime = meta
@@ -479,24 +644,14 @@ fn scan_file(
         return Ok((0, 0, 0));
     }
 
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let file_stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let session = session_of(path);
+    let parsed = open_rollout(path)
+        .and_then(|log| parse_file(log, &session, &path_str))
+        .map_err(|e| format!("{path_str}: {e}"))?;
 
-    // Codex re-parses changed or parser-versioned files in full.
-    db::clear_codex_ctx_tools_for_session(conn, &path_str, &file_stem)
-        .map_err(|e| e.to_string())?;
-
-    let parsed = parse_file(&content, &file_stem, &path_str);
-
-    let inserted = if parser_repair {
-        db::replace_file_events(conn, &path_str, &parsed.events).map_err(|e| e.to_string())?;
-        parsed.events.len() as u64
-    } else {
-        db::insert_events(conn, &parsed.events).map_err(|e| e.to_string())?
-    };
+    // Codex re-parses changed files in full.
+    db::clear_codex_ctx_tools_for_session(conn, &session).map_err(|e| e.to_string())?;
+    let inserted = db::insert_new_events(conn, &parsed.events).map_err(|e| e.to_string())?;
     let readings = if include_limit_readings {
         db::insert_limit_readings(conn, &parsed.readings).map_err(|e| e.to_string())?
     } else {
@@ -566,35 +721,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events WHERE source='codex'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n2, 2);
-
-        // A parser upgrade replaces stale rows from this file, including bad
-        // replay usage previously persisted under the `unknown` sentinel.
-        let source_file = fixture_root().join("rollout-fixture.jsonl");
-        let source_file = source_file.to_string_lossy();
-        conn.execute(
-            "INSERT INTO events (dedup_key, source, timestamp, model, source_file) \
-             VALUES ('codex:stale-replay', 'codex', 1, 'unknown', ?1)",
-            [&source_file],
-        )
-        .unwrap();
-        let old_offset = std::fs::metadata(source_file.as_ref()).unwrap().len() as i64;
-        conn.execute(
-            "UPDATE scanned_files SET byte_offset = ?2 WHERE path = ?1",
-            rusqlite::params![source_file.as_ref(), old_offset],
-        )
-        .unwrap();
-
-        let repaired = scan_codex(&mut conn, &[fixture_root()]);
-        assert_eq!(repaired.events_inserted, 2);
-        let (rows, unknown): (i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE model = 'unknown') \
-                 FROM events WHERE source = 'codex'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((rows, unknown), (2, 0));
     }
 
     fn write_rollout(dir: &std::path::Path, name: &str, lines: &[&str]) -> std::path::PathBuf {
@@ -679,7 +805,7 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-08-12T12:05:02.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130,"cached_input_tokens":30,"output_tokens":17,"total_tokens":147}}}}"#,
         ]);
         write_rollout(&root, "child-2.jsonl", &[
-            r#"{"type":"session_meta","timestamp":"2026-08-12T12:10:00.000Z","payload":{"id":"child-2","forked_from_id":"parent","thread_source":"subagent","cwd":"/p"}}"#,
+            r#"{"type":"session_meta","timestamp":"2026-08-12T12:10:00.000Z","payload":{"id":"child-2","forked_from_id":"parent","thread_source":"user","cwd":"/p"}}"#,
             r#"{"type":"session_meta","timestamp":"2026-08-12T12:10:00.001Z","payload":{"id":"parent","thread_source":"user","cwd":"/p"}}"#,
             r#"{"type":"event_msg","timestamp":"2026-08-12T12:10:00.002Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":40,"output_tokens":20,"total_tokens":220}}}}"#,
             r#"{"type":"turn_context","timestamp":"2026-08-12T12:10:01.000Z","payload":{"model":"gpt-5.6-sol"}}"#,
@@ -1079,6 +1205,26 @@ mod tests {
     }
 
     #[test]
+    fn the_log_written_last_gives_the_tool_calls_in_whichever_home_it_is() {
+        let call = r#"{"type":"response_item","timestamp":"2026-08-11T09:00:00.000Z","payload":{"type":"function_call","name":"shell"}}"#;
+        for live in [0, 1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let homes = ["a", "b"].map(|home| tmp.path().join(home));
+            for (n, home) in homes.iter().enumerate() {
+                let calls = if n == live { [call].repeat(2) } else { vec![call] };
+                let log = write_rollout(home, "rollout-a.jsonl", &calls);
+                let written = std::time::Duration::from_secs(if n == live { 2 } else { 1 });
+                let log = std::fs::File::options().write(true).open(log).unwrap();
+                log.set_modified(std::time::UNIX_EPOCH + written).unwrap();
+            }
+            let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+            scan_codex(&mut conn, &homes);
+            let tools = ctx_tools(&conn, &Filters::default()).unwrap();
+            assert_eq!(tools[0].calls, 2, "home {live}");
+        }
+    }
+
+    #[test]
     fn codex_missing_default_root_does_not_promote_relocated_limits() {
         let tmp = tempfile::tempdir().unwrap();
         let missing_default = tmp.path().join("missing/sessions");
@@ -1325,8 +1471,12 @@ mod tests {
         )
     }
 
+    fn parse(content: &str) -> ParsedCodexFile {
+        parse_file(content.as_bytes(), "rollout", "/p/rollout.jsonl").unwrap()
+    }
+
     fn readings_of(content: &str) -> Vec<LimitReading> {
-        parse_file(content, "rollout", "/p/rollout.jsonl").readings
+        parse(content).readings
     }
 
     /// The evidence facts a Codex Reading proves, and the two it cannot.
@@ -1449,15 +1599,11 @@ mod tests {
                 r#"{{"type":"event_msg","timestamp":"{ts}","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{total},"cached_input_tokens":0,"output_tokens":0,"total_tokens":{total}}}}},"rate_limits":{{"limit_id":"codex","primary":{{"used_percent":{pct},"window_minutes":10080,"resets_at":1786879486}},"secondary":null,"plan_type":"plus"}}}}}}"#
             )
         };
-        let parsed = parse_file(
-            &format!(
-                "{}\n{}\n",
-                block("2026-08-10T03:16:19.385Z", 100, 40.0),
-                block("2026-08-10T04:16:19.385Z", 300, 41.0),
-            ),
-            "rollout",
-            "/p/rollout.jsonl",
-        );
+        let parsed = parse(&format!(
+            "{}\n{}\n",
+            block("2026-08-10T03:16:19.385Z", 100, 40.0),
+            block("2026-08-10T04:16:19.385Z", 300, 41.0),
+        ));
         let stamps: Vec<(i64, i64)> = parsed
             .readings
             .iter()
@@ -1579,7 +1725,7 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-08-10T03:16:19.385Z","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":42.0,"window_minutes":10080,"resets_at":1786879486},"secondary":null}}}"#,
         ]
         .join("\n") + "\n";
-        let parsed = parse_file(&content, "rollout", "/p/rollout.jsonl");
+        let parsed = parse(&content);
         assert_eq!(parsed.events.len(), 0, "an info:null line is still no usage event");
         assert_eq!(parsed.readings.len(), 1, "but it is a Limit Reading");
         assert_eq!(parsed.readings[0].used_pct, 42.0);
@@ -1595,7 +1741,7 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-07-03T06:37:23.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130,"cached_input_tokens":10,"output_tokens":60,"total_tokens":190}}}}"#,
         ]
         .join("\n") + "\n";
-        let parsed = parse_file(&content, "rollout", "/p/rollout.jsonl");
+        let parsed = parse(&content);
         assert!(
             parsed
                 .events
@@ -1668,6 +1814,615 @@ mod tests {
         assert_eq!(again.limit_readings, 0, "nothing changed, so nothing signals");
     }
 
+    // ---- requests keep their name, copies stay copies (ADR-0028) ----
+
+    /// The UUIDv7 Codex would mint `ms` after 2026-08-12T12:00:00Z.
+    fn minted(ms: u64) -> String {
+        let at = 1_786_536_000_000u64 + ms;
+        format!("{:08x}-{:04x}-7000-8000-000000000000", at >> 16, at & 0xffff)
+    }
+
+    /// One `token_count` line: the running total and the request's own figures,
+    /// each as (input, cached, output).
+    fn count(ts: &str, total: (i64, i64, i64), last: (i64, i64, i64)) -> String {
+        let usage = |(input, cached, output): (i64, i64, i64)| {
+            format!(
+                r#"{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":{},"total_tokens":{}}}"#,
+                output / 2,
+                input + output
+            )
+        };
+        format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{},"last_token_usage":{}}}}}}}"#,
+            usage(total),
+            usage(last)
+        )
+    }
+
+    fn turn(id: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-08-12T12:00:01.000Z","type":"turn_context","payload":{{"turn_id":"{id}","model":"gpt-5.6-sol"}}}}"#
+        )
+    }
+
+    fn child_meta(id: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-08-12T12:10:00.000Z","type":"session_meta","payload":{{"id":"{id}","forked_from_id":"{}","parent_thread_id":"{}","thread_source":"subagent","cwd":"/p"}}}}"#,
+            minted(0),
+            minted(0)
+        )
+    }
+
+    /// The first line of a log that is not said to open with a copy, unless `more` does.
+    fn own_meta(more: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-08-12T12:10:00.000Z","type":"session_meta","payload":{{{more}"id":"{}","cwd":"/p"}}}}"#,
+            minted(600_000)
+        )
+    }
+
+    fn write_log(dir: &std::path::Path, name: &str, lines: &[String]) -> std::path::PathBuf {
+        write_rollout(dir, name, &lines.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// (prompt, cached, output) of every Codex Record, in the order booked.
+    fn sizes(conn: &Connection) -> Vec<(i64, i64, i64)> {
+        conn.prepare(
+            "SELECT input_tokens + cache_read_tokens, cache_read_tokens, output_tokens \
+             FROM events WHERE source = 'codex' ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_log_codex_rewrites_in_place_books_nothing_again() {
+        // September 2026: Codex added an `ordinal` to every line of its old
+        // logs. Same requests, every one of them at a new position.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let lines = [
+            turn(&minted(1_000)),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+            count("2026-08-12T12:00:03.000Z", (250, 90, 30), (150, 70, 20)),
+        ];
+        write_log(&root, "rollout-a.jsonl", &lines);
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+
+        let rewritten: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(n, line)| line.replacen('{', &format!(r#"{{"ordinal":{n},"#), 1))
+            .chain([count("2026-08-12T12:00:09.000Z", (400, 200, 45), (150, 110, 15))])
+            .collect();
+        write_log(&root, "rollout-a.jsonl", &rewritten);
+        let again = scan_codex(&mut conn, std::slice::from_ref(&root));
+
+        assert_eq!(again.events_inserted, 1, "only the request that is new");
+        assert_eq!(sizes(&conn), [(100, 20, 10), (150, 70, 20), (150, 110, 15)]);
+        // The Ledger keeps the name, so any other would book everything again.
+        let name: String = conn
+            .query_row("SELECT dedup_key FROM events ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "codex-total:rollout-a:400/200/45");
+    }
+
+    #[test]
+    fn a_later_reading_of_a_cut_down_log_leaves_the_stored_record_alone() {
+        // The copy Codex cut down has lost the history the first reading saw,
+        // so what it makes of the request's Context is worth less, not more.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let message = |text: &str| {
+            format!(
+                r#"{{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":"{text}"}}}}"#
+            )
+        };
+        let reasoning = r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"reasoning","summary":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#;
+        let request = count("2026-08-12T12:00:02.000Z", (1000, 0, 10), (1000, 0, 10));
+        write_log(&root, "rollout-a.jsonl", &[
+            message(&"a".repeat(400)),
+            reasoning.to_string(),
+            turn(&minted(1_000)),
+            request.clone(),
+        ]);
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+        let stored = |conn: &Connection| -> (Option<String>, i64, i64) {
+            conn.query_row("SELECT model, ctx_messages, ctx_reasoning FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+        };
+        let first = stored(&conn);
+        assert!(first.1 > first.2 && first.2 > 0, "{first:?}");
+
+        write_log(&root, "rollout-a.jsonl", &[reasoning.to_string(), message("a"), request]);
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+
+        assert_eq!(stored(&conn), first);
+    }
+
+    #[test]
+    fn a_childs_replay_ends_at_its_own_first_turn_not_at_a_copied_one() {
+        // The copy brings the parent's turns along with its requests. A turn's
+        // id carries the moment it was minted, and a copied one is older than
+        // the child itself.
+        let call = |name: &str| {
+            format!(
+                r#"{{"timestamp":"2026-08-12T12:10:00.000Z","type":"response_item","payload":{{"type":"function_call","call_id":"c","name":"{name}","arguments":"{{}}"}}}}"#
+            )
+        };
+        let log = [
+            child_meta(&minted(600_000)),
+            turn(&minted(1_000)),
+            call("parents_tool"),
+            count("2026-08-12T12:10:00.000Z", (100, 20, 10), (100, 20, 10)),
+            turn("auto-compact-1"),
+            count("2026-08-12T12:10:00.000Z", (250, 90, 30), (150, 70, 20)),
+            turn(&minted(600_001)),
+            // Codex writes the last total once more before the first Request.
+            count("2026-08-12T12:10:01.000Z", (250, 90, 30), (150, 70, 20)),
+            call("childs_tool"),
+            count("2026-08-12T12:10:05.000Z", (400, 200, 45), (150, 110, 15)),
+            turn("auto-compact-1"),
+            count("2026-08-12T12:10:09.000Z", (500, 290, 50), (100, 90, 5)),
+        ]
+        .join("\n");
+        let parsed = parse(&log);
+        let own: Vec<i64> = parsed.events.iter().map(|e| e.output_tokens).collect();
+        assert_eq!(own, [15, 5]);
+        let tools: Vec<&str> = parsed.tool_rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(tools, ["childs_tool"], "the parent's calls are the parent's");
+    }
+
+    #[test]
+    fn a_child_whose_ids_tell_no_time_still_ends_its_replay_at_the_first_turn() {
+        // Either the turn has no id, or the thread has one that is no UUIDv7.
+        let random = "ffffffff-ffff-4fff-8fff-ffffffffffff".to_string();
+        for (thread, first_turn) in [
+            (minted(600_000), turn("").replace(r#""turn_id":"","#, "")),
+            (random, turn(&minted(600_001))),
+        ] {
+            let log = [
+                child_meta(&thread),
+                count("2026-08-12T12:10:00.000Z", (100, 20, 10), (100, 20, 10)),
+                first_turn,
+                count("2026-08-12T12:10:05.000Z", (250, 90, 30), (150, 70, 20)),
+            ]
+            .join("\n");
+            assert_eq!(parse(&log).events.len(), 1, "{thread}");
+        }
+    }
+
+    #[test]
+    fn the_first_line_of_a_cut_down_log_books_the_request_not_the_whole_past() {
+        // Codex keeps only the end of a migrated subagent log. Its first
+        // running total holds everything used before the cut.
+        let log = [
+            child_meta(&minted(600_000)),
+            turn(&minted(600_001)),
+            count("2026-08-12T12:10:00.000Z", (900_000, 800_000, 5_000), (3_000, 2_000, 40)),
+            count("2026-08-12T12:10:00.000Z", (904_000, 803_000, 5_050), (4_000, 3_000, 50)),
+        ]
+        .join("\n");
+        let parsed = parse(&log);
+        let booked: Vec<_> = parsed
+            .events
+            .iter()
+            .map(|e| (e.input_tokens, e.cache_read_tokens, e.output_tokens, e.reasoning_tokens))
+            .collect();
+        assert_eq!(booked, [(1_000, 2_000, 40, Some(20)), (1_000, 3_000, 50, Some(25))]);
+
+        // Or the line restates the total and no request at all.
+        let baseline = [
+            child_meta(&minted(600_000)),
+            turn(&minted(600_001)),
+            count("2026-08-12T12:10:00.000Z", (900_000, 800_000, 5_000), (0, 0, 0)),
+            count("2026-08-12T12:10:00.000Z", (904_000, 803_000, 5_050), (4_000, 3_000, 50)),
+        ]
+        .join("\n");
+        assert_eq!(parse(&baseline).events.len(), 1);
+    }
+
+    #[test]
+    fn a_counter_that_starts_over_loses_no_request() {
+        // Codex zeroes the running total when a prompt overflows the window.
+        let log = [
+            count("2026-08-12T12:00:02.000Z", (90_000, 0, 700), (90_000, 0, 700)),
+            count("2026-08-12T12:00:03.000Z", (80_000, 0, 82), (80_000, 0, 82)),
+            count("2026-08-12T12:00:04.000Z", (170_000, 70_000, 100), (90_000, 70_000, 18)),
+        ]
+        .join("\n");
+        let parsed = parse(&log);
+        let booked: Vec<_> = parsed
+            .events
+            .iter()
+            .map(|e| (e.input_tokens + e.cache_read_tokens, e.output_tokens, e.reasoning_tokens))
+            .collect();
+        assert_eq!(
+            booked,
+            [(90_000, 700, Some(350)), (80_000, 82, Some(41)), (90_000, 18, Some(9))]
+        );
+    }
+
+    /// (prompt, cached, output, reasoning) of every Request in a log.
+    fn figures(log: &[String]) -> Vec<(i64, i64, i64, Option<i64>)> {
+        parse(&log.join("\n"))
+            .events
+            .iter()
+            .map(|e| {
+                let prompt = e.input_tokens + e.cache_read_tokens;
+                (prompt, e.cache_read_tokens, e.output_tokens, e.reasoning_tokens)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_response_that_broke_off_is_booked_with_what_it_used() {
+        // Codex 0.163 and later add it to the total and leave the figures beside
+        // the total as they were: those of the Request before, or nothing after
+        // the Session was compacted.
+        let first = count("2026-12-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10));
+        let next = count("2026-12-12T12:00:04.000Z", (9_300, 8_100, 5_040), (200, 80, 30));
+        for beside in [(100, 20, 10), (0, 0, 0)] {
+            let broke_off = count("2026-12-12T12:00:03.000Z", (9_100, 8_020, 5_010), beside);
+            assert_eq!(
+                figures(&[first.clone(), broke_off, next.clone()]),
+                [
+                    (100, 20, 10, Some(5)),
+                    (9_000, 8_000, 5_000, Some(2_500)),
+                    (200, 80, 30, Some(15)),
+                ],
+                "{beside:?}",
+            );
+        }
+        // Compacting restates the total with nothing beside it first.
+        let compacted = count("2026-12-12T12:00:03.000Z", (100, 20, 10), (0, 0, 0));
+        let broke_off = count("2026-12-12T12:00:04.000Z", (9_100, 8_020, 5_010), (0, 0, 0));
+        assert_eq!(figures(&[first, compacted, broke_off]).len(), 2);
+    }
+
+    #[test]
+    fn what_a_turn_taken_back_used_is_booked_once_whenever_the_log_was_read() {
+        // Rewriting a log, Codex leaves out the turns that were taken back. The
+        // total still holds what they used.
+        let whole = [
+            turn(&minted(1_000)),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+            count("2026-08-12T12:00:03.000Z", (250, 90, 30), (150, 70, 20)),
+        ];
+        let next = count("2026-08-12T12:00:09.000Z", (400, 200, 45), (150, 110, 15));
+        let rewritten = [whole[0].clone(), whole[1].clone(), next];
+        for before in [&whole[..], &whole[..2], &[]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("sessions");
+            let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+            for log in [before, &rewritten[..]] {
+                write_log(&root, "rollout-a.jsonl", log);
+                scan_codex(&mut conn, std::slice::from_ref(&root));
+            }
+            assert_eq!(
+                sizes(&conn),
+                [(100, 20, 10), (150, 70, 20), (150, 110, 15)],
+                "{} lines were read before",
+                before.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn what_has_no_line_of_its_own_brings_nothing_but_its_size() {
+        let parsed = parse(&[
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"hello"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+            count("2026-08-12T12:00:09.000Z", (400, 200, 45), (150, 110, 15)),
+        ].join("\n"));
+        let told: Vec<_> = parsed
+            .events
+            .iter()
+            .map(|e| (e.input_tokens, e.reasoning_tokens, e.ctx.messages.is_some()))
+            .collect();
+        assert_eq!(told, [(80, Some(5), true), (80, None, false), (40, Some(7), true)]);
+    }
+
+    #[test]
+    fn a_total_that_starts_over_leaves_nothing_out() {
+        for (total, own) in [
+            // The next Request alone is more than the whole total was.
+            ((900, 80, 30), (900, 80, 30)),
+            // More would have been read from the cache than there was prompt.
+            ((1_000, 900, 60), (700, 650, 30)),
+            // Less would have been written than nothing.
+            ((1_000, 90, 35), (700, 30, 30)),
+        ] {
+            let log = [
+                count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+                count("2026-08-12T12:00:03.000Z", total, own),
+            ];
+            assert_eq!(figures(&log).len(), 2, "{total:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_copy_leaves_out_is_the_parents() {
+        let meta = child_meta(&minted(600_000));
+        let first = count("2026-08-12T12:10:00.000Z", (100, 20, 10), (100, 20, 10));
+        let last = count("2026-08-12T12:10:00.000Z", (400, 200, 45), (150, 110, 15));
+        let turn = turn(&minted(600_001));
+        let restated = count("2026-08-12T12:10:05.000Z", (400, 200, 45), (0, 0, 0));
+        let own = count("2026-08-12T12:10:05.000Z", (500, 290, 50), (100, 90, 5));
+        for log in [
+            vec![&meta, &first, &last, &turn, &own],
+            // The parent took its last turn back just before.
+            vec![&meta, &first, &turn, &own],
+            vec![&meta, &first, &turn, &restated, &own],
+        ] {
+            let log: Vec<String> = log.into_iter().cloned().collect();
+            assert_eq!(figures(&log), [(100, 90, 5, Some(2))], "{} lines", log.len());
+        }
+    }
+
+    #[test]
+    fn what_a_log_takes_over_from_another_is_not_booked_again() {
+        // A fork or a Session taken back goes on from the other log's total and
+        // from the figure beside it, here that of `last`. Codex writes both down
+        // when the first response is interrupted, and the figure when it breaks off.
+        let goes_on = |build: &str| {
+            own_meta(&format!(
+                r#""history_base":{{"thread_id":"{}"}},"cli_version":"{build}","#,
+                minted(0)
+            ))
+        };
+        // The line for a response that used `own`, then the total after it.
+        let response = |own: (i64, i64, i64), total, beside| {
+            let (input, cached, output) = own;
+            let record = format!(
+                r#"{{"timestamp":"2026-12-12T12:10:05.000Z","type":"token_usage_record","payload":{{"usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output}}}}}}}"#
+            );
+            vec![record, count("2026-12-12T12:10:05.000Z", total, beside)]
+        };
+        let (last, own, broken) = ((150, 70, 20), (150, 110, 15), (9_000, 8_000, 5_000));
+        let interrupted = vec![count("2026-12-12T12:10:02.000Z", (250, 90, 30), last)];
+        let finished = response(own, (400, 200, 45), own);
+        let breaks_off = response(broken, (9_250, 8_090, 5_030), last);
+        let breaks_off_later = response(broken, (9_400, 8_200, 5_045), own);
+        // The context window ran over, and the counter began again.
+        let over = vec![count("2026-12-12T12:10:05.000Z", (0, 0, 0), (0, 0, 0))];
+        let breaks_off_after = response(broken, broken, (0, 0, 0));
+        let (own, broken) = ((150, 110, 15, Some(7)), (9_000, 8_000, 5_000, Some(2_500)));
+        for build in ["0.153.0-alpha.3", "0.177.1", "1.0.0"] {
+            for (responses, booked) in [
+                (vec![&finished, &breaks_off_later], vec![own, broken]),
+                (vec![&finished, &over, &breaks_off_after], vec![own, broken]),
+                (vec![&interrupted, &finished], vec![own]),
+                (vec![&interrupted, &breaks_off], vec![broken]),
+                (vec![&breaks_off], vec![]),
+            ] {
+                let mut log = vec![goes_on(build), turn(&minted(600_001))];
+                log.extend(responses.into_iter().flatten().cloned());
+                assert_eq!(figures(&log), booked, "{build}");
+            }
+        }
+        // A fork whose history was compacted before its first turn began.
+        let log = [
+            vec![goes_on("0.177.1").replace("history_base", r#"forked_from_id":"x","history_base"#)],
+            vec![count("2026-12-12T12:10:01.000Z", (250, 90, 30), (0, 0, 0)), turn(&minted(600_001))],
+            response((9_000, 8_000, 5_000), (9_250, 8_090, 5_030), (0, 0, 0)),
+        ];
+        assert_eq!(figures(&log.concat()), [broken]);
+        // A Session that goes on from no other has nothing to take over.
+        let log = [
+            vec![own_meta(r#""cli_version":"0.177.1","#), turn(&minted(600_001))],
+            breaks_off_after,
+        ];
+        assert_eq!(figures(&log.concat()), [broken]);
+        // Older builds have no such line, so there the first total is believed.
+        let log = [goes_on("0.152.9"), turn(&minted(600_001)), finished[1].clone()];
+        assert_eq!(figures(&log), [own]);
+    }
+
+    #[test]
+    fn a_session_that_goes_on_from_no_other_begins_with_nothing_used() {
+        let request = |own| count("2026-08-12T12:10:05.000Z", (250, 90, 30), own);
+        for (own, booked) in [
+            // The first turn was taken back, and Codex left it out of the log.
+            ((150, 70, 20), vec![(100, 20, 10, None), (150, 70, 20, Some(10))]),
+            // The first response broke off.
+            ((0, 0, 0), vec![(250, 90, 30, Some(15))]),
+        ] {
+            let log = [own_meta(""), turn(&minted(600_001)), request(own)];
+            assert_eq!(figures(&log), booked);
+        }
+    }
+
+    #[test]
+    fn a_subagent_given_only_its_parents_last_turns_is_known_by_its_source() {
+        // With Codex 0.119 to 0.128 nothing else in the log tells.
+        let log = [
+            own_meta(r#""source":{"subagent":{"thread_spawn":{"depth":1}}},"#),
+            count("2026-08-12T12:10:00.000Z", (900_000, 800_000, 5_000), (3_000, 2_000, 40)),
+            turn(&minted(600_001)),
+            count("2026-08-12T12:10:05.000Z", (904_000, 803_000, 5_050), (4_000, 3_000, 50)),
+        ];
+        assert_eq!(figures(&log), [(4_000, 3_000, 50, Some(25))]);
+    }
+
+    #[test]
+    fn a_requests_own_cache_writes_are_booked_and_checked() {
+        let usage = |[input, cached, written, output]: [i64; 4]| {
+            format!(
+                r#"{{"input_tokens":{input},"cached_input_tokens":{cached},"cache_write_input_tokens":{written},"output_tokens":{output}}}"#
+            )
+        };
+        let line = |total, own| {
+            format!(
+                r#"{{"timestamp":"2026-08-12T12:00:02.000Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{},"last_token_usage":{}}}}}}}"#,
+                usage(total),
+                usage(own)
+            )
+        };
+        let parsed = parse(&[
+            line([9_000, 6_000, 700, 90], [1_000, 200, 300, 10]),
+            // More read and written than the prompt was long.
+            line([9_100, 6_090, 720, 95], [100, 90, 20, 5]),
+        ].join("\n"));
+        let booked: Vec<_> = parsed
+            .events
+            .iter()
+            .map(|e| (e.input_tokens, e.cache_read_tokens, e.cache_write_5m_tokens, e.output_tokens))
+            .collect();
+        assert_eq!((booked, parsed.skipped), (vec![(500, 200, 300, 10)], 1));
+    }
+
+    // ---- logs Codex has compressed ----
+
+    fn compress(path: &std::path::Path) -> std::path::PathBuf {
+        let packed = path.with_extension("jsonl.zst");
+        std::fs::write(&packed, zstd::encode_all(&std::fs::read(path).unwrap()[..], 0).unwrap())
+            .unwrap();
+        packed
+    }
+
+    #[test]
+    fn a_compressed_log_is_read_like_the_plain_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let plain = write_log(&root, "rollout-a.jsonl", &[
+            turn(&minted(1_000)),
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+        ]);
+        let packed = compress(&plain);
+        std::fs::remove_file(&plain).unwrap();
+
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        let first = scan_codex(&mut conn, std::slice::from_ref(&root));
+        assert_eq!((first.error, first.events_inserted), (None, 1));
+        let (session, source_file): (String, String) = conn
+            .query_row("SELECT session_id, source_file FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(session, "rollout-a", "the Session is not named after its packing");
+        assert_eq!(source_file, packed.to_string_lossy());
+        assert_eq!(scan_codex(&mut conn, std::slice::from_ref(&root)).events_inserted, 0);
+    }
+
+    #[test]
+    fn a_log_changing_between_plain_and_compressed_stays_one_session() {
+        // A week idle packs a log, going on with the Session unpacks it.
+        // Between the two steps both files are there, and Codex itself then
+        // goes by the plain one.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let mut lines = vec![
+            turn(&minted(1_000)),
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+        ];
+        let plain = write_log(&root, "rollout-a.jsonl", &lines);
+        // Neither is one that Codex has not finished writing.
+        for unfinished in ["rollout-a.jsonl.tmp", "rollout-a.jsonl.zst.tmp"] {
+            std::fs::copy(&plain, root.join(unfinished)).unwrap();
+        }
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        let mut check = |requests: usize, when: &str| {
+            let result = scan_codex(&mut conn, std::slice::from_ref(&root));
+            db::prune_missing_files(&conn).unwrap();
+            assert_eq!(result.error, None);
+            let tools = ctx_tools(&conn, &Filters::default()).unwrap();
+            assert_eq!((sizes(&conn).len(), tools[0].calls), (requests, 1), "{when}");
+        };
+        check(1, "plain");
+        let packed = compress(&plain);
+        check(1, "both");
+        std::fs::remove_file(&plain).unwrap();
+        check(1, "compressed");
+        lines.push(count("2026-08-20T12:00:02.000Z", (250, 90, 30), (150, 70, 20)));
+        write_log(&root, "rollout-a.jsonl", &lines);
+        check(2, "unpacked, the old copy still there");
+        std::fs::remove_file(&packed).unwrap();
+        check(2, "plain again");
+    }
+
+    #[test]
+    fn of_a_log_and_its_compressed_copy_the_plain_one_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let plain = write_log(&root, "rollout-a.jsonl", &[
+            turn(&minted(1_000)),
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+        ]);
+        let packed = compress(&plain);
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+        // Codex had just unpacked it and now removes the copy.
+        std::fs::remove_file(packed).unwrap();
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+        db::prune_missing_files(&conn).unwrap();
+        assert_eq!(ctx_tools(&conn, &Filters::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_log_two_homes_share_keeps_its_tool_calls_single_once_one_has_packed_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = ["a", "b"].map(|home| tmp.path().join(home));
+        let plain = write_log(&roots[0], "rollout-a.jsonl", &[
+            turn(&minted(1_000)),
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+        ]);
+        std::fs::create_dir_all(&roots[1]).unwrap();
+        std::fs::hard_link(&plain, roots[1].join("rollout-a.jsonl")).unwrap();
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        let mut calls = || {
+            assert_eq!(scan_codex(&mut conn, &roots).error, None);
+            db::prune_missing_files(&conn).unwrap();
+            ctx_tools(&conn, &Filters::default()).unwrap()[0].calls
+        };
+        assert_eq!(calls(), 1);
+        compress(&plain);
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(calls(), 1);
+    }
+
+    #[test]
+    fn a_damaged_compressed_log_is_reported_and_read_once_it_is_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let mut lines = vec![
+            turn(&minted(1_000)),
+            r#"{"timestamp":"2026-08-12T12:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}"#.to_string(),
+            count("2026-08-12T12:00:02.000Z", (100, 20, 10), (100, 20, 10)),
+        ];
+        write_log(&root, "rollout-a.jsonl", &lines);
+        let mut conn = open_db(&tmp.path().join("t.db")).unwrap();
+        scan_codex(&mut conn, std::slice::from_ref(&root));
+
+        lines.push(count("2026-08-12T12:00:03.000Z", (250, 90, 30), (150, 70, 20)));
+        let plain = write_log(&root, "rollout-a.jsonl", &lines);
+        let packed = compress(&plain);
+        std::fs::remove_file(&plain).unwrap();
+        let whole = std::fs::read(&packed).unwrap();
+        std::fs::write(&packed, &whole[..whole.len() / 2]).unwrap();
+
+        let error = scan_codex(&mut conn, std::slice::from_ref(&root)).error.unwrap();
+        assert!(error.contains("rollout-a.jsonl.zst"), "{error}");
+        assert_eq!(sizes(&conn), [(100, 20, 10)]);
+        let tools = ctx_tools(&conn, &Filters::default()).unwrap();
+        assert_eq!(tools.len(), 1, "what is known of its Context stays as well");
+
+        std::fs::write(&packed, &whole).unwrap();
+        assert_eq!(scan_codex(&mut conn, std::slice::from_ref(&root)).error, None);
+        assert_eq!(sizes(&conn), [(100, 20, 10), (150, 70, 20)]);
+    }
+
     // ---- pure parse_file core (no DB) ----
 
     #[test]
@@ -1676,7 +2431,7 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-04-23T12:23:28.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":50,"total_tokens":150}}}}"#,
             r#"{"type":"event_msg","timestamp":"2026-04-23T12:23:35.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":60,"output_tokens":90,"total_tokens":290}}}}"#,
         ].join("\n") + "\n";
-        let parsed = parse_file(&content, "rollout", "/p/rollout.jsonl");
+        let parsed = parse(&content);
         assert_eq!(parsed.events.len(), 2);
         // Line 1: Δinput 100 − Δcached 20 → input 80, cache_read 20, output 50.
         assert_eq!(
@@ -1700,7 +2455,7 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-04-25T09:00:05.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":25,"total_tokens":150}}}}"#,
             r#"{"type":"event_msg","timestamp":"2026-04-25T09:00:10.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":30,"total_tokens":230}}}}"#,
         ].join("\n") + "\n";
-        let parsed = parse_file(&content, "rollout", "/p/rollout.jsonl");
+        let parsed = parse(&content);
         assert_eq!(parsed.events.len(), 2, "middle zero-delta line skipped");
         let total_reas: i64 = parsed.events.iter().filter_map(|e| e.reasoning_tokens).sum();
         assert_eq!(total_reas, 30, "reasoning-only advance rides along to the next event");
@@ -1718,7 +2473,7 @@ mod tests {
             r#"{"type":"response_item","timestamp":"2026-05-01T09:00:03.000Z","payload":{"type":"function_call_output","output":"cccccccccccccccccccccccccccccccccccccccc"}}"#,
             r#"{"type":"event_msg","timestamp":"2026-05-01T09:00:04.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"cached_input_tokens":100,"output_tokens":50,"total_tokens":950}}}}"#,
         ].join("\n") + "\n";
-        let parsed = parse_file(&content, "rollout", "/p/rollout.jsonl");
+        let parsed = parse(&content);
         assert_eq!(parsed.events.len(), 1);
         let ctx = parsed.events[0].ctx;
         let m = ctx.messages.unwrap();

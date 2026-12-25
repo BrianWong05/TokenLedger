@@ -679,6 +679,14 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+static INSERT_NEW_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO events ({}) VALUES ({}) ON CONFLICT(dedup_key) DO NOTHING",
+        cols_csv(),
+        placeholders()
+    )
+});
+
 static REPLACE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT OR REPLACE INTO events ({}) VALUES ({})",
@@ -994,6 +1002,8 @@ pub fn insert_limit_readings(
     Ok(written)
 }
 
+/// Fills a Ledger in the tests.
+#[cfg(test)]
 pub fn insert_events(conn: &mut Connection, events: &[UsageEvent]) -> rusqlite::Result<u64> {
     let tx = conn.transaction()?;
     let before: i64 = tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
@@ -1008,11 +1018,28 @@ pub fn insert_events(conn: &mut Connection, events: &[UsageEvent]) -> rusqlite::
     Ok((after - before).max(0) as u64)
 }
 
+/// Like insert_events, but a stored Record stays exactly as it is. For a Source
+/// that thins out its own logs: a later reading of a Request can only know less
+/// than the first one did (Codex, ADR-0028). So no re-scan can backfill a column
+/// added later, either.
+pub fn insert_new_events(conn: &mut Connection, events: &[UsageEvent]) -> rusqlite::Result<u64> {
+    let tx = conn.transaction()?;
+    let mut inserted = 0;
+    {
+        let mut stmt = tx.prepare(&INSERT_NEW_SQL)?;
+        for e in events {
+            inserted += stmt.execute(&event_params(e)[..])? as u64;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
 /// Like insert_events, but first deletes every row whose dedup_key matches one
 /// of the `superseded` GLOB patterns, in the same transaction. A Source uses
 /// this when its Artifact proves that finer Records stand in a coarser one's
-/// place — the only deletion the Ledger's add-only rule permits (see
-/// CONTEXT.md, Ledger). The finer Records need not carry the same usage:
+/// place — with the repair of ADR-0028 the only deletions the Ledger's add-only
+/// rule permits (see CONTEXT.md, Ledger). The finer Records need not carry the same usage:
 /// OpenCode's per-Model split re-divides one total, while Claude's per-call
 /// split reads a signal the coarser Record never had and so also corrects it.
 /// `events` may be empty, and is when the replacements are written separately —
@@ -1085,12 +1112,10 @@ pub fn upsert_events(conn: &mut Connection, events: &[UsageEvent]) -> rusqlite::
 }
 
 /// Deletes the file's Records, then inserts the given ones. An empty slice
-/// therefore *clears* the file — deliberately, because `codex.rs`'s
-/// `parser_repair` path needs exactly that. Every other caller guards
-/// `events.is_empty()` at the call site instead (TOKL-28): an Artifact whose
-/// usage field has moved parses to nothing, and clearing it there would delete
-/// Records the parser can no longer re-derive. Do not "fix" this centrally —
-/// refusing an empty slice here would break the repair path.
+/// therefore *clears* the file, so every caller guards `events.is_empty()` at
+/// the call site (TOKL-28): an Artifact whose usage field has moved parses to
+/// nothing, and clearing it would delete Records the parser can no longer
+/// re-derive.
 pub fn replace_file_events(
     conn: &mut Connection,
     source_file: &str,
@@ -1147,12 +1172,12 @@ pub fn set_file_state(conn: &Connection, path: &str, state: FileState) -> rusqli
 
 /// Removes Records by dedup_key.
 ///
-/// The Ledger never deletes Records (see the schema note above) — with one
-/// exception this exists for: a Source whose key scheme becomes finer-grained
-/// leaves the coarse rows it used to book standing beside their replacements,
-/// where they double-count. Only the caller knows which keys its new rows
-/// supersede, so the check lives there and this stays a plain delete. Never
-/// use it to prune history a re-scan cannot re-derive.
+/// The Ledger never deletes Records (see the schema note above) — with two
+/// exceptions: the repair of ADR-0028, and the one this exists for. A Source
+/// whose key scheme becomes finer-grained leaves the coarse rows it used to book
+/// standing beside their replacements, where they double-count. Only the caller
+/// knows which keys its new rows supersede, so the check lives there and this
+/// stays a plain delete. Never use it to prune history a re-scan cannot re-derive.
 pub fn delete_events(conn: &Connection, dedup_keys: &[String]) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("DELETE FROM events WHERE dedup_key = ?1")?;
     for key in dedup_keys {
@@ -1251,20 +1276,15 @@ pub fn clear_ctx_tools_for_file(conn: &Connection, source_file: &str) -> rusqlit
     Ok(())
 }
 
+/// Clears the tool rows of a Codex Session from whichever of its logs they came:
+/// a log is named after its Session, in every home and packed or not.
 pub fn clear_codex_ctx_tools_for_session(
     conn: &Connection,
-    source_file: &str,
     session_id: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM ctx_tools
-         WHERE source = 'codex'
-           AND (source_file = ?1 OR EXISTS (
-             SELECT 1 FROM events
-             WHERE events.source_file = ctx_tools.source_file
-               AND events.source = 'codex' AND events.session_id = ?2
-           ))",
-        params![source_file, session_id],
+        "DELETE FROM ctx_tools WHERE source = 'codex' AND instr(source_file, ?1 || '.jsonl') > 0",
+        [session_id],
     )?;
     Ok(())
 }
@@ -3188,40 +3208,29 @@ mod tests {
     }
 
     // The Codex Context clear is session-scoped, not file-scoped: a rollout that
-    // also lives under a second Session root is re-parsed under a different path,
-    // and the rows the other copy left behind belong to the same session, so a
-    // re-parse from byte 0 has to take them too or the drill-down doubles. Its
-    // reach stops at that session and at Codex: another session's rows, and any
-    // other Source's rows on the very same path, are none of its business.
+    // also lives under a second Session root, or that Codex has packed, is
+    // re-parsed under a different path, and the rows the other copy left behind
+    // belong to the same session, so a re-parse from byte 0 has to take them too
+    // or the drill-down doubles. Its reach stops at that session and at Codex:
+    // another session's rows, and any other Source's rows on the very same path,
+    // are none of its business.
     #[test]
     fn clearing_a_codex_session_reaches_every_copy_of_it_and_nothing_else() {
         let (_dir, mut conn) = temp_db();
         let ts = 1_782_907_200i64;
-        let codex_event = |dedup_key: &str, source_file: &str, session_id: &str| UsageEvent {
-            source: "codex".to_string(),
-            session_id: Some(session_id.to_string()),
-            ..sample_event(dedup_key, source_file)
-        };
-        add_ctx_tool_rows(&mut conn, "codex", "/a/rollout-x.jsonl", &[
-            ("shell".to_string(), 100, 1, ts),
-        ]).unwrap();
-        add_ctx_tool_rows(&mut conn, "codex", "/b/rollout-x.jsonl", &[
-            ("shell".to_string(), 100, 1, ts),
-        ]).unwrap();
-        add_ctx_tool_rows(&mut conn, "codex", "/c/rollout-y.jsonl", &[
-            ("shell".to_string(), 40, 1, ts),
-        ]).unwrap();
-        add_ctx_tool_rows(&mut conn, "claude", "/b/rollout-x.jsonl", &[
-            ("Bash".to_string(), 7, 1, ts),
-        ]).unwrap();
-        // Only events carry the session id, so the copies of a session are found
-        // through them and never through the path.
-        insert_events(&mut conn, &[
-            codex_event("codex:rollout-x:0", "/b/rollout-x.jsonl", "rollout-x"),
-            codex_event("codex:rollout-y:0", "/c/rollout-y.jsonl", "rollout-y"),
-        ]).unwrap();
+        for (source, path) in [
+            ("codex", "/a/rollout-x.jsonl"),
+            ("codex", "/b/rollout-x.jsonl.zst"),
+            ("codex", "/c/rollout-y.jsonl"),
+            // A thread taken back goes on in a log named after the first one.
+            ("codex", "/c/rollout-x-2.jsonl"),
+            ("claude", "/b/rollout-x.jsonl"),
+        ] {
+            add_ctx_tool_rows(&mut conn, source, path, &[("shell".to_string(), 100, 1, ts)])
+                .unwrap();
+        }
 
-        clear_codex_ctx_tools_for_session(&conn, "/a/rollout-x.jsonl", "rollout-x").unwrap();
+        clear_codex_ctx_tools_for_session(&conn, "rollout-x").unwrap();
 
         let left: Vec<(String, String)> = {
             let mut stmt = conn
@@ -3232,6 +3241,7 @@ mod tests {
         };
         assert_eq!(left, vec![
             ("claude".to_string(), "/b/rollout-x.jsonl".to_string()),
+            ("codex".to_string(), "/c/rollout-x-2.jsonl".to_string()),
             ("codex".to_string(), "/c/rollout-y.jsonl".to_string()),
         ]);
     }
