@@ -30,7 +30,10 @@ place. Those finer Records need not carry the same usage: OpenCode's split of a
 Session into its Requests re-divides one total, while Claude's per-call split
 reads a signal the coarser Record never had, so it also corrects what that
 Record got wrong. Supersession always rests on evidence the Source supplies,
-never on a recount of what the Ledger already holds.
+never on a recount of what the Ledger already holds. Where the Source proves that
+two Records are one Request, the one booked first stays; that a Record is another
+Session's Request copied along, the original stays; that a Record stands for more
+than its own Request, it goes and is booked anew (ADR-0028).
 _Avoid_: Cache, database, store
 
 **Scan**:
@@ -241,23 +244,25 @@ auxiliary work — compression, title generation, background review — stays
 visible at all: Hermes books those outside its own Session rollup. A branched pi
 Session retains the Requests from every branch, including branches no longer
 active.
-Copying pi history into a fork or clone creates no new Requests; the child
-becomes a separate Session only when it produces its first new Request. Pi
-usage without a reliable Session identity remains in the Ledger but contributes
-to no Session count.
+Copying history into a pi fork or clone, or into a Codex fork or subagent,
+creates no new Requests; the child becomes a separate Session only when it
+produces its first new Request. Pi usage without a reliable Session identity
+remains in the Ledger but contributes to no Session count.
 _Avoid_: Conversation, run, thread
 
 **Request**:
 One observable unit of model work, normally one API call. The displayed
 **Requests** figure is exact for Claude (whose `usage.iterations` reports every
 call a single message made, so a message that fell back between Models counts one
-Request per call, each under the Model that ran it), Codex, Gemini, Antigravity,
+Request per call, each under the Model that ran it), Gemini, Antigravity,
 OpenCode, pi assistant messages, Hermes (via its summed `api_call_count`), and
 Grok (whose Turn reports the calls it made, so a Turn is many Requests rather
 than one); each pi auxiliary usage block counts as one Request even when it may
 aggregate several calls, making that contribution a documented lower bound.
-Requests is a sum of source-observable calls or call groups, never a Ledger row
-count.
+Codex's figure is not exact either: the running total it is read from leaves out
+most Requests that compact a Session, and copies in forks older than Codex 0.100
+count as Requests. Requests is a sum of source-observable calls or call groups,
+never a Ledger row count.
 _Avoid_: Call count, hits
 
 **Unbooked Request**:

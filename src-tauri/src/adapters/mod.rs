@@ -4,6 +4,7 @@ pub mod claude_ctx;
 pub mod cline;
 pub mod codebuddy;
 pub mod codex;
+pub mod codex_repair;
 pub mod copilot;
 pub mod ctx;
 pub mod exec_class;
@@ -49,20 +50,21 @@ pub(crate) fn upsert_events_count(
 }
 
 pub(crate) fn find_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
-    find_jsonl_inner(dir, out);
+    find_files(dir, |path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"), out);
 }
 
-pub(crate) fn find_jsonl_by_file_identity(
+pub(crate) fn find_files_by_identity(
     dir: &Path,
+    wanted: fn(&Path) -> bool,
     out: &mut Vec<PathBuf>,
     aliases: &mut Vec<PathBuf>,
     seen: &mut HashSet<FileIdentity>,
 ) {
     let mut files = Vec::new();
-    find_jsonl(dir, &mut files);
+    find_files(dir, wanted, &mut files);
     // A symlink and its target share one identity, so only their order decides
-    // which spelling wins — and the winner's file stem keys every event the
-    // rollout mints (codex.rs:287), so a change of winner mints a permanent
+    // which spelling wins — and the winner's file name keys every event the
+    // rollout mints (codex.rs, request_key), so a change of winner mints a permanent
     // second copy of the Session. Sort links last so the real file always wins
     // and the key cannot move when someone drops a link beside it.
     // Decorated so the flag costs one `symlink_metadata` per path rather than
@@ -110,9 +112,9 @@ fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     path.canonicalize()
 }
 
-fn find_jsonl_inner(dir: &Path, out: &mut Vec<PathBuf>) {
+fn find_files(dir: &Path, wanted: fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
     if dir.is_file() {
-        if dir.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        if wanted(dir) {
             out.push(dir.to_path_buf());
         }
         return;
@@ -127,10 +129,8 @@ fn find_jsonl_inner(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         let path = entry.path();
         if file_type.is_dir() {
-            find_jsonl_inner(&path, out);
-        } else if path.is_file()
-            && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-        {
+            find_files(&path, wanted, out);
+        } else if path.is_file() && wanted(&path) {
             out.push(path);
         }
     }

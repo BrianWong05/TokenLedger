@@ -13,3 +13,7 @@ An Unpriced earlier day takes the first priced snapshot observed after it. This
 implements the explicit assumption that the route used today's Model while
 turning the backfill into a fixed historical fact; later prices cannot rewrite
 it again. Other Models retain ADR-0009's current resolution behavior.
+
+Up to 0.4.6 the snapshots held OpenAI's discounted Flex rate, half the List Price
+(ADR-0009). That was a mistake, not a later price, so the repair of ADR-0028
+corrects those days once.

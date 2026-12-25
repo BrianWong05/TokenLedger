@@ -1,6 +1,6 @@
 [package]
 name = "tokenledger"
-version = "0.4.6"
+version = "0.4.7"
 description = "TokenLedger — AI usage tracker"
 authors = ["Brian Wong"]
 license = "MIT"
