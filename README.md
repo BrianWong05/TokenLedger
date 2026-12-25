@@ -210,19 +210,21 @@ mode — `~/Library/Application Support/com.brianwong.tokenledger/` on macOS,
 0.4.6 and earlier counted many Codex requests two or more times. The first scan
 that finds such usage counts each of them once, so your Codex tokens can fall a
 lot ([ADR-0028](docs/adr/0028-a-codex-request-is-known-by-its-running-total.md)).
-They can also rise, because sessions that Codex had compressed or archived are
-now read. The cost can fall or rise, because several OpenAI models had also been
-priced at half their list price
+They can also rise, because logs that Codex had archived or compressed are now
+read. The cost can fall with the tokens, or rise because several OpenAI models had
+been priced at half their list price
 ([ADR-0009](docs/adr/0009-price-a-model-at-its-publishers-rate.md)).
 
-That scan first leaves a copy of the whole database beside it,
-`tokenledger.db.pre-codex-repair.bak`. If the disk has no room for the copy,
-nothing is corrected and no Codex usage is read until it has. The app never opens
-the copy again, so delete it whenever you like. To go back, quit TokenLedger and
-install 0.4.6, because every later version corrects the copy again at its next
-scan. Then move `tokenledger.db`, `tokenledger.db-wal` and `tokenledger.db-shm` to
-another folder and rename the copy to `tokenledger.db`. Keep the files you moved:
-what was booked since, and is in no log any more, is only in them.
+That scan first leaves a copy of the whole database in the folder named above,
+`tokenledger.db.pre-codex-repair.bak`. If the disk has no room for the copy, no
+count is corrected and no Codex usage is read until it has. You need the copy only
+to go back, so delete it whenever you like.
+
+To go back, quit TokenLedger and install 0.4.6, because every later version
+corrects a restored copy at its next scan. Then move `tokenledger.db`,
+`tokenledger.db-wal` and `tokenledger.db-shm` to another folder and rename the copy
+to `tokenledger.db`. Keep the files you moved: usage recorded since the update is
+only in them once its log is gone.
 
 ## Where the numbers bend
 
@@ -251,11 +253,11 @@ distort something in a way worth knowing before you trust a figure.
   `docs/source-evidence/antigravity.md`.
 - **Claude Code rolls worktrees up.** A git worktree is attributed to its parent
   repository rather than appearing as a project of its own.
-- **Codex leaves some of its own work out.** The running total TokenLedger goes by
-  leaves out the requests that compact a session, so they are not counted: 0.8% of
-  the tokens on the machine this was checked on. Codex also cuts old logs down.
-  What it removed before TokenLedger first read them is missing for good, and what
-  was counted by then stays; see `docs/source-evidence/codex.md`.
+- **Codex leaves some of its own work out.** The running total that TokenLedger
+  reads leaves out the requests that compact a session, so they are not counted:
+  0.8% of the tokens on the machine this was checked on. Codex also cuts old logs
+  down. What it cut before TokenLedger first read them is missing for good; what it
+  cuts later stays counted. See `docs/source-evidence/codex.md`.
 - **Goose has two supported storage shapes.** Modern `usage_ledger` rows are
   one Usage Record each, except those left to another agent's own log and the
   second of two equal ones. Sessions of Goose 1.39 to 1.41 have only totals,
