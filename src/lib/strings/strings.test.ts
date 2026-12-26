@@ -56,6 +56,17 @@ describe('strings', () => {
     }
   });
 
+  // The panel checks live as the page does, and the question left it out from
+  // 0.3.0 to 0.4.7. Both lines that say when checks run name it, by the name
+  // Settings gives it.
+  it('names the panel wherever it says when live checks run', () => {
+    for (const lang of ['en', 'zh-Hant'] as const) {
+      for (const key of ['limits.optinBounds', 'limits.optoutNote'] as const) {
+        expect(limits[lang][key], `${lang}.${key}`).toContain(settings[lang]['settings.menuBar']);
+      }
+    }
+  });
+
   // Same rule, second term: CONTEXT.md's *Unbooked Request* rejects "dropped",
   // "lost", "zero-token record" and "skipped". "Skipped" is the sharp one — the
   // Overview already says it about unrecognised log lines two elements away

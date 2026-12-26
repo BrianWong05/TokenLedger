@@ -12,19 +12,22 @@ import { fetchLimits, checkLiveLimits, scan } from '../api';
 import type { SourceLimits } from '../types';
 
 // The stored preference keys the Limits surfaces own. None is read by Rust, so
-// they live in web storage rather than growing the Settings contract. Two are
-// this page's alone; `PANEL_WINDOWS_KEY` and `PANEL_CARDS_KEY` are the
-// exceptions and deliberately shared — Settings writes them and the panel
-// reads them, which is still both ends inside the webviews.
-// The `.3` is a consent version, not clutter: the disclosure this boolean
+// they live in web storage rather than growing the Settings contract. The panel
+// reads all four: this page writes the first two, and Settings writes
+// `PANEL_WINDOWS_KEY` and `PANEL_CARDS_KEY`, which is still both ends inside the
+// webviews.
+// The `.4` is a consent version, not clutter: the disclosure this boolean
 // records acceptance of named only Claude Code's sign-in at `.1`, gained
-// Codex's at `.2`, and now covers Antigravity's — whose Google sign-in works on
+// Codex's at `.2`, and at `.3` Antigravity's — whose Google sign-in works on
 // hourly passes, so checking it means asking Google for a fresh one (ADR-0020).
 // That broke the `.2` promise that a sign-in is "never refreshed", so the
-// question changed and has to be asked again. The old key is deliberately
-// orphaned — no migration — so nobody's earlier yes is stretched over a question
-// they were never shown.
-export const LIVE_ENABLED_KEY = 'tl.limits.liveEnabled.3';
+// question changed and had to be asked again. `.4` names the Menu Bar Extra
+// panel, which has checked on every open since TOKL-19 under a yes to "only when
+// you open this page or press Refresh"; it also says that Grok's sign-in may not
+// survive a check and that Copilot's may be the GitHub CLI's. The old key is
+// deliberately orphaned — no migration — so nobody's earlier yes is stretched
+// over a question they were never shown.
+export const LIVE_ENABLED_KEY = 'tl.limits.liveEnabled.4';
 export const MODE_KEY = 'tl.limits.mode';
 // Which windows each Source shows on the tray panel before its card is
 // expanded, as JSON: Source key → window keys. Settings writes it, the panel

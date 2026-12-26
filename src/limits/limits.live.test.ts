@@ -46,6 +46,14 @@ describe('runDueLiveChecks', () => {
     expect(port.store.size).toBe(0);
   });
 
+  it('does nothing at all once the opt-in is taken back, even past the floor', () => {
+    const past = String(T0 - LIVE_FLOOR_MS);
+    const port = fakePort({ [LIVE_ENABLED_KEY]: 'false', [lastCheckKey('claude')]: past });
+    expect(runDueLiveChecks(port, T0)).toBeNull();
+    expect(port.checked).toEqual([]);
+    expect(port.store.get(lastCheckKey('claude'))).toBe(past);
+  });
+
   it('checks every live Source once, and the floor holds a repeat', async () => {
     const port = fakePort({ [LIVE_ENABLED_KEY]: 'true' });
     await runDueLiveChecks(port, T0);

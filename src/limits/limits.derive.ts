@@ -21,7 +21,8 @@ export type Mode = 'left' | 'used';
  * Four resolved card states. `nothing-recorded` is the `logs` analogue of
  * `signed-out`: a Source we can read but have never seen a request from. A card
  * always exists for a catalogued Source — a missing card would read as
- * "unsupported", which is a lie.
+ * "unsupported", which is a lie. Only `knownCards` leaves one out, while live
+ * checks are off.
  */
 export type CardState = 'live' | 'signed-out' | 'error' | 'nothing-recorded';
 
@@ -437,6 +438,35 @@ export function cards(
       ...(failure && failure !== 'signed-out' ? { detail: failure.detail } : {}),
     };
   });
+}
+
+/**
+ * The cards while live checks are off, never agreed to or turned off again: only
+ * what is known without asking a vendor. No verdict applies, because no sign-in
+ * is being tried, and a Usage Reset count goes to unknown. A window whose reset
+ * has passed is left out rather than drawn as unused: only a `logs` figure can
+ * stand for that, because a request made on this computer would have been
+ * logged. A row read an hour or more before the card's newest is left out too:
+ * the card has one line to date its figures, and some of Claude's weeks come only
+ * from a live check. A Source left without a figure gets no card, since nobody
+ * looks for its sign-in then.
+ */
+export function knownCards(stored: SourceLimits[], nowSec: number, mode: Mode): CardView[] {
+  const known = stored.map((s) => {
+    const windows = s.windows.filter(
+      (w) =>
+        drawsWindow(s.source, w.windowKey, s.plan) &&
+        (w.via === 'logs' || w.resetsAt === null || w.resetsAt > nowSec),
+    );
+    // No later than now: a clock that ran ahead must not make the others look old.
+    const newest = Math.min(nowSec, Math.max(...windows.map((w) => w.observedAt)));
+    return {
+      ...s,
+      usageResetsAvailable: null,
+      windows: windows.filter((w) => newest - w.observedAt < 3600),
+    };
+  });
+  return cards(known, nowSec, mode).filter((c) => c.windows.length > 0);
 }
 
 /**

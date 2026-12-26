@@ -136,7 +136,9 @@ with a bar per Limit, driven by the newest valid Limit Reading. It ignores the
 Overview's date window and Source selection entirely — it is now, not a range.
 A Source that cannot expose Limits gets no card; one that could but has no
 credentials gets a disabled card, so "not signed in" and "unsupported" never
-look alike. Limits describe the subscription even when the Ledger observes
+look alike. While live checks are off, whether never accepted or turned off
+again, a Source without a figure gets no card: nobody looks for its credentials
+then. Limits describe the subscription even when the Ledger observes
 only some of that Source's surfaces: GitHub Copilot's account-wide Limits may
 therefore include IDE or cloud activity absent from locally observed Usage
 Records, and that gap is never reconstructed from credit changes. Copilot emits

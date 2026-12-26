@@ -60,3 +60,8 @@ half of bound 1 stands unbroken, and the residual cost is the same re-login the
 signed-out card already points at (bound 4). Bounds 2–4 stand. No secret is
 sent: xAI's is a public client. The full rationale lives in `grok-limits`'s
 module header.
+
+Bound 3's "a person asked" covers the Menu Bar Extra panel too: opening it and
+its Rescan ask, under the same floor. Either surface asks only while the reader's
+yes stands. It is given on the Limits tab, under a version that changes with the
+question, and taken back there.

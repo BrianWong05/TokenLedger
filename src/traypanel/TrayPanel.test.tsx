@@ -1435,6 +1435,7 @@ describe('TrayPanel limits', () => {
     };
     const container = await mountWithLimits(
       makeFakeLimits([desktopOnly], {
+        [LIVE_ENABLED_KEY]: 'true',
         [lastFailureKey('claude')]: 'signed-out',
         [lastCheckKey('claude')]: String(Date.now()),
       }),
@@ -1453,6 +1454,7 @@ describe('TrayPanel limits', () => {
     // Limits page, not here.
     const withFresh = await mountWithLimits(
       makeFakeLimits([claudeStored(), codexStored()], {
+        [LIVE_ENABLED_KEY]: 'true',
         [lastFailureKey('claude')]: 'signed-out',
         [lastCheckKey('claude')]: String(Date.now()),
       }),
@@ -1460,19 +1462,6 @@ describe('TrayPanel limits', () => {
     expect(
       Array.from(withFresh.querySelectorAll('.tp-limcard-name')).map((e) => e.textContent),
     ).toEqual(['Codex']);
-
-    // A verdict older than the floor says nothing about now — the card
-    // returns, same replay rule as the page.
-    document.body.replaceChildren();
-    const withStale = await mountWithLimits(
-      makeFakeLimits([claudeStored(), codexStored()], {
-        [lastFailureKey('claude')]: 'signed-out',
-        [lastCheckKey('claude')]: String(Date.now() - 24 * 3600 * 1000),
-      }),
-    );
-    expect(
-      Array.from(withStale.querySelectorAll('.tp-limcard-name')).map((e) => e.textContent),
-    ).toEqual(['Claude', 'Codex']);
   });
 
   it('keeps the card up through a couldn\'t-check verdict — the figures are held Readings', async () => {
@@ -1481,6 +1470,7 @@ describe('TrayPanel limits', () => {
     // rather than making the Source vanish for the floor's duration.
     const container = await mountWithLimits(
       makeFakeLimits([claudeStored(), codexStored()], {
+        [LIVE_ENABLED_KEY]: 'true',
         [lastFailureKey('claude')]:
           'error:the vendor rate-limited this check (429) — try again in a minute',
         [lastCheckKey('claude')]: String(Date.now()),
@@ -1491,13 +1481,52 @@ describe('TrayPanel limits', () => {
     ).toEqual(['Claude', 'Codex']);
   });
 
-  it('frames the numerals by the stored Left/Used mode', async () => {
-    const container = await mountWithLimits(
-      makeFakeLimits([claudeStored()], { 'tl.limits.mode': 'used' }),
-    );
+  it('asks nobody once live checks are off, and says how old each card is', async () => {
+    // No open brings these figures current: three-day-old ones would pass for
+    // now, and a Session that has reset since would read 100% left. A verdict
+    // from before the press takes no card down.
+    const now = Math.floor(Date.now() / 1000);
+    const old = claudeStored();
+    old.windows = old.windows.map((w) => ({
+      ...w,
+      observedAt: now - 3 * 86_400,
+      resetsAt: w.windowKey === 'five_hour' ? now - 60 : w.resetsAt,
+    }));
+    const port = makeFakeLimits([old], {
+      [LIVE_ENABLED_KEY]: 'false',
+      [lastFailureKey('claude')]: 'signed-out',
+      [lastCheckKey('claude')]: String(Date.now()),
+    });
+    const off = await mountWithLimits(port);
+    expect(port.checked).toEqual([]);
+    expect(off.querySelector('.tp-limcard-age')?.textContent).toBe('3d ago');
     expect(
-      Array.from(container.querySelectorAll('.tp-limmeter-v')).map((v) => v.textContent),
-    ).toEqual(['38%', '69%']);
+      Array.from(off.querySelectorAll('.tp-limmeter')).map((m) => [
+        m.querySelector('.tp-limmeter-k')?.textContent, m.querySelector('.tp-limmeter-v')?.textContent,
+      ]),
+    ).toEqual([['Weekly', '31%']]);
+
+    // Never answered is the same state, and everybody's after the key changed.
+    const unasked = await mountWithLimits(makeFakeLimits([old]));
+    expect(unasked.querySelector('.tp-limcard-age')?.textContent).toBe('3d ago');
+
+    // Checked on this very open: the age would be noise.
+    const on = await mountWithLimits(makeFakeLimits([old], { [LIVE_ENABLED_KEY]: 'true' }));
+    expect(on.querySelector('.tp-limcard')).not.toBeNull();
+    expect(on.querySelector('.tp-limcard-age')).toBeNull();
+  });
+
+  it('frames the numerals by the stored Left/Used mode, with live checks on and off', async () => {
+    for (const live of ['true', 'false']) {
+      const container = await mountWithLimits(
+        makeFakeLimits([claudeStored()], { 'tl.limits.mode': 'used', [LIVE_ENABLED_KEY]: live }),
+      );
+      expect(
+        Array.from(container.querySelectorAll('.tp-limmeter')).map((m) => [
+          m.querySelector('.tp-limmeter-v')?.textContent, m.querySelector('.tp-limmeter-t')?.textContent,
+        ]),
+      ).toEqual([['38%', '· 3h 10m'], ['69%', '· 2d 4h']]);
+    }
   });
 
   it('checks live Sources on open only behind the opt-in, at most once per floor', async () => {

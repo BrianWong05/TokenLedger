@@ -49,7 +49,7 @@ an invoice.
 | Tab | What's on it |
 |---|---|
 | **Overview** | Everything above, over a date window and source selection you choose — plus **Export** (the whole selected window written to one sectioned CSV), **Trend** (enlarges into its own window, bucket size, and per-bucket CSV export), **Activity** (a 12-month heatmap that enlarges into a rotatable 3D landscape), and **Profile** (the window's models ranked across every source, top five with the rest one click away). Activity deliberately ignores the date window and source selection; Profile follows the window but never the source selection. |
-| **Limits** | Vendor usage windows as percentages used or left, with reset times. Live checks for Claude, Codex, Copilot, Grok, and Antigravity require a one-time opt-in, reuse each tool's saved sign-in, and run when you open the tab or press **Refresh**. Claude's card can also fill without one — see [Claude Limits without a live check](#claude-limits-without-a-live-check). |
+| **Limits** | Vendor usage windows as percentages used or left, with reset times. Live checks for Claude, Codex, Copilot, Grok, and Antigravity are off until you enable them, reuse each tool's saved sign-in, and run when you open or refresh this tab or the Menu Bar Extra panel; a button under the cards turns them off again. Claude's card can also fill without one — see [Claude Limits without a live check](#claude-limits-without-a-live-check). |
 | **Pricing** | Every model seen in the ledger with its resolved list price, the catalog it came from, and any override you've set |
 | **Settings** | Theme (system / light / dark), language (English / 繁體中文), display currency at a fixed exchange rate, launch at login, window and Menu Bar Extra scan intervals, panel limit-card visibility/order and collapsed meters, daily update checks with in-app or OS notices plus download/restart controls, and **Custom range presets** — up to four of your own beside the four that ship, each a rolling *last N days* or a completed calendar period. Add one, reorder them by dragging (or with the arrows), retype a rolling one's day count, remove any; each row shows the dates it currently resolves to, and the picker lists them in the order you put them in. |
 
@@ -151,12 +151,15 @@ OpenRouter's model list for pricing, and the GitHub release manifest for
 updates. One optional feature reaches further and asks first: enabling **live
 limit checks** on the Limits tab runs a separate companion process that presents
 the sign-in each tool already stores to its own vendor — Claude Code's to
-`api.anthropic.com`, Codex's to `chatgpt.com`, Copilot's to `api.github.com`,
-Grok's to `cli-chat-proxy.grok.com`, Antigravity's to Google — read-only, only
-when you open that page or press Refresh, never on a timer, to ask how much of
-each rolling window you have used.
-Until you press that button, no credential is read and no authenticated request
-exists, and **no companion ever writes your sign-in files.** Most present a
+`api.anthropic.com`, Codex's to `chatgpt.com`, Copilot's (or the GitHub CLI's, or a
+GitHub token in your environment) to `api.github.com`, Grok's to
+`cli-chat-proxy.grok.com` (and, to renew an expired one, to `auth.x.ai`),
+Antigravity's to Google — read-only, only when you open or refresh that tab or the
+Menu Bar Extra panel, never on a timer, to ask how much of each rolling window you
+have used. Once you turn them off again on the same tab, no new check starts; one
+already running finishes. Until you enable them, no credential is read and no
+authenticated request exists, and **no companion ever writes your sign-in files.**
+Most present a
 still-valid token untouched. Two may need a fresh one first: Antigravity's Google
 sign-in works on hourly passes, so the companion mints one the way Antigravity
 itself does — used once, never stored, your saved sign-in unaltered; and Grok's
@@ -227,6 +230,9 @@ free space. If there is no room, the next start tries again.
 Your own backups and copies, and CSV files you exported, keep what they hold. If you
 gave one to somebody, replace the keys that may be in it.
 
+If you had live limit checks on, they are off after this update until you enable them
+again on the Limits tab, because the question you said yes to has changed.
+
 ### Updating from 0.4.6 or earlier
 
 0.4.6 and earlier counted many Codex requests two or more times. The first scan
@@ -247,7 +253,9 @@ corrects a restored copy at its next scan. Then move `tokenledger.db`,
 `tokenledger.db-wal` and `tokenledger.db-shm` to another folder and rename the copy
 to `tokenledger.db`. If `tokenledger.db.pre-codex-repair.bak-journal` is there, rename
 it to `tokenledger.db-journal`. Keep the files you moved: usage recorded since the
-update is only in them once its log is gone.
+update is only in them once its log is gone. If you ever enabled live limit checks in
+0.4.7 or earlier, 0.4.6 runs them again, even if you have turned them off since, and it
+has no button to turn them off.
 
 ## Where the numbers bend
 
