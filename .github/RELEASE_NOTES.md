@@ -25,8 +25,8 @@ planned; until then that click is the price of admission.
 > need the AppIndicator extension. Without a tray you can still open the window, but
 > the app's resident presence is how you get back to it.
 
-Every download here updates itself from then on — one install, then the app keeps
-itself current.
+One install is enough: from then on the app offers you each later version itself, and
+installs it when you press **Update**.
 
 ## Claude 5-hour reset times (optional)
 
