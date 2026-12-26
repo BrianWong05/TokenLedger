@@ -719,6 +719,19 @@ describe('bars', () => {
     expect(model.querySelector('.tl-lim-label')?.textContent).toBe('ZephyrWeekly');
   });
 
+  it('claims no period for a window whose key names none', async () => {
+    const c = await mount(fakePort({
+      list: () => Promise.resolve([{
+        source: 'copilot',
+        plan: 'individual_pro',
+        usageResetsAvailable: null,
+        windows: [{ windowKey: 'premium_requests', windowMinutes: null, usedPct: 25, resetsAt: NOW + 9 * DAY, observedAt: NOW, via: 'live', estimate: makeFakeEstimate() }],
+      }]),
+    }));
+    expect(rows(cardFor(c, 'Copilot'))[0].querySelector('.tl-lim-label')?.textContent)
+      .toBe('Premium requests');
+  });
+
   it('names the pool on every Antigravity bar, since the duration alone addresses two', async () => {
     const c = await mount(fakePort({ list: () => Promise.resolve([ANTIGRAVITY_LIVE]) }));
     const card = cardFor(c, 'Antigravity');

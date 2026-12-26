@@ -32,6 +32,7 @@ export function windowText(t: LimitT, label: WindowLabelParts): { text: string; 
   if (label.kind === 'model') {
     return { text: `${pool}${label.model}`, sub: `· ${t('limits.win.weeklySub')}` };
   }
+  if (label.kind === 'unnamed') return { text: pool + label.text };
   if (label.kind === 'other') {
     return { text: pool + fill(t('limits.win.other'), { n: label.minutes }) };
   }

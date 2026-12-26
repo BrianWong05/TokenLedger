@@ -276,7 +276,9 @@ export function estimateView(
  * Window key → the label parts to render. The known Claude keys and Codex's
  * duration classes are named; a per-model window is DISCOVERED from the key's
  * own tail, so a `seven_day_zephyr` nobody has seen renders as "Zephyr" rather
- * than disappearing.
+ * than disappearing. Only that prefix makes such a window weekly: a key of no
+ * known form, like Copilot's `premium_requests`, renders by its own words and
+ * claims no period.
  *
  * A key may carry a **pool** ahead of a colon — `gemini:w300`. Antigravity is
  * the first Source where the pool is a genuine second axis rather than a slot:
@@ -294,6 +296,7 @@ export function windowLabel(
 ):
   | { kind: 'session' | 'weekly' | 'weeklyCredits' | 'monthlyCredits'; pool?: string; model?: undefined }
   | { kind: 'model'; model: string; pool?: string }
+  | { kind: 'unnamed'; text: string; pool?: string }
   | { kind: 'other'; minutes: string; pool?: string } {
   const split = key.indexOf(':');
   if (split > 0) {
@@ -311,7 +314,7 @@ export function windowLabel(
   // being guessed into a lane it may not belong to.
   const minutes = /^w(\d+)$/.exec(key);
   if (minutes) return { kind: 'other', minutes: minutes[1] };
-  return { kind: 'model', model: capitalize(key) };
+  return { kind: 'unnamed', text: capitalize(key) };
 }
 
 function capitalize(s: string): string {

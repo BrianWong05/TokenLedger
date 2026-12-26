@@ -331,6 +331,7 @@ function Row({ w, source, mode, t }: { w: WindowView; source: string; mode: Mode
             {label.kind === 'weeklyCredits' && t('limits.win.weeklyCredits')}
             {label.kind === 'monthlyCredits' && t('limits.win.monthlyCredits')}
             {label.kind === 'other' && fill(t('limits.win.other'), { n: label.minutes })}
+            {label.kind === 'unnamed' && label.text}
             {label.kind === 'model' && (
               <>
                 {label.model}

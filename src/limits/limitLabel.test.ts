@@ -14,6 +14,8 @@ describe('a window label as text', () => {
     expect(text('w43200', 'grok')).toEqual({ text: 'Monthly credits' });
     expect(text('seven_day_fable')).toEqual({ text: 'Fable', sub: '· Weekly' });
     expect(text('w120', 'codex')).toEqual({ text: '120 window' });
+    // Nothing says how long this one runs, so neither does the label.
+    expect(text('premium_requests', 'copilot')).toEqual({ text: 'Premium requests' });
   });
 
   // The separator both surfaces print. It is pinned because they once assembled

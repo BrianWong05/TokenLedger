@@ -162,6 +162,18 @@ describe('window labels', () => {
     expect(windowLabel('seven_day_zephyr')).toEqual({ kind: 'model', model: 'Zephyr' });
   });
 
+  it('claims no period for a key of no known form', () => {
+    expect(windowLabel('premium_requests', 'copilot')).toEqual({
+      kind: 'unnamed',
+      text: 'Premium requests',
+    });
+    // Claude's desktop app names this one, and nobody says how long it runs.
+    expect(windowLabel('omelette_promotional')).toEqual({
+      kind: 'unnamed',
+      text: 'Omelette promotional',
+    });
+  });
+
   it('keeps an unrecognised Codex duration as its raw minutes', () => {
     expect(windowLabel('w4321')).toEqual({ kind: 'other', minutes: '4321' });
   });
