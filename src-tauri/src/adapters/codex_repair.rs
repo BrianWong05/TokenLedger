@@ -1037,6 +1037,31 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_loses_the_scripts_in_it_and_stays_a_way_back() {
+        let mut s = Setup::new();
+        let lines = [meta(0, None), turn(1), count(2, [100, 20, 10], [100, 20, 10])];
+        s.booked_before(0, 1, &lines);
+        s.booked_before(0, 2, &rewritten(&lines));
+        let script = ("unknown".into(), "python3".into(), "python3 SECRET()".into(), 10, 1, 0);
+        db::add_ctx_exec_rows(&mut s.conn, "claude", "f1", &[script]).unwrap();
+        s.scan();
+        let secret = |s: &Setup| {
+            std::fs::read(s.backup()).unwrap().windows(6).any(|window| window == b"SECRET")
+        };
+        assert!(secret(&s));
+
+        let mut copy =
+            Connection::open_with_flags(s.backup(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        db::forget_commands(&mut copy).unwrap();
+        assert!(!secret(&s));
+        let records: i64 =
+            copy.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(records, 2, "both, as before the repair");
+        // To go back, the reader renames this one file.
+        assert!(!Path::new(&format!("{}-wal", s.backup().display())).exists());
+    }
+
+    #[test]
     fn without_a_copy_nothing_is_changed_and_nothing_is_booked() {
         let mut s = Setup::new();
         let mut lines = vec![meta(0, None), turn(1), count(2, [100, 20, 10], [100, 20, 10])];

@@ -362,8 +362,8 @@ describe('context blocks', () => {
 
   // esc guards twelve text cells across these five blocks, and every other
   // fixture here is comma-free, so without this its removal from any of them
-  // passes the suite. `sed -i 's/a,b/c/' f` reduces to the cmd below, which is
-  // an ordinary command that carries a comma into the first column.
+  // passes the suite. No signature holds a comma (ADR-0011), but the writer does
+  // not count on that.
   it("quotes a comma in a Context first column, and in the Model block's source", () => {
     const csv = windowReportCsv(
       reportInput({

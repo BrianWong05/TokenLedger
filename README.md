@@ -135,10 +135,13 @@ What the database does hold:
 - absolute paths you already know: the working directory a request came from,
   and the log file it was read out of
 - the *names* of tools, MCP servers, skills, and subagents invoked
-- for Claude Code's Bash drill-down only, a two-word command signature — the
-  executable plus its first non-flag argument. `git commit`, `npm install`, and
-  yes, `cat ~/clients/acme/prod.env`. That second word is a real exposure and it
-  is deliberate; see
+- for Claude Code's Bash drill-down only, a command signature of at most two
+  words — the executable, plus its first non-flag argument if that is a plain
+  name or path. `git commit`, `npm install`, and yes,
+  `cat ~/clients/acme/prod.env`. Scripts, sentences, `https://` addresses and
+  values assigned to variables are left out, and so is whatever `echo`, `grep`,
+  `sed`, `curl` and a few others are given. That second word is a real exposure
+  and it is deliberate — after a flag it can even be a password; see
   [ADR-0011](docs/adr/0011-the-ledger-persists-names-never-content.md) for the
   trade-off and its bounds.
 
@@ -205,6 +208,25 @@ mode — `~/Library/Application Support/com.brianwong.tokenledger/` on macOS,
 `%APPDATA%\com.brianwong.tokenledger\` on Windows,
 `~/.local/share/com.brianwong.tokenledger/` on Linux.
 
+### Updating from 0.4.7 or earlier
+
+0.4.7 and earlier stored more of a Bash command than the two words described under
+[Privacy](#privacy): a whole script given to `python3 -c`, for example, what `grep`
+searched for, or the key in `API_KEY=… npm test` or in a header for `curl`. The
+first start of a later version takes that out of the database, and out of
+`tokenledger.db.pre-codex-repair.bak` if that copy is there
+([ADR-0011](docs/adr/0011-the-ledger-persists-names-never-content.md)). A plain word
+or two can stay where the stored text does not show that it came from a script, a
+search or a value. No token count changes, but some commands are now listed as
+`unknown`.
+
+Both files are rewritten for this, so that the text does not stay behind in them.
+That takes a few seconds and, for the moment, about twice the size of the database in
+free space. If there is no room, the next start tries again.
+
+Your own backups and copies, and CSV files you exported, keep what they hold. If you
+gave one to somebody, replace the keys that may be in it.
+
 ### Updating from 0.4.6 or earlier
 
 0.4.6 and earlier counted many Codex requests two or more times. The first scan
@@ -223,8 +245,9 @@ to go back, so delete it whenever you like.
 To go back, quit TokenLedger and install 0.4.6, because every later version
 corrects a restored copy at its next scan. Then move `tokenledger.db`,
 `tokenledger.db-wal` and `tokenledger.db-shm` to another folder and rename the copy
-to `tokenledger.db`. Keep the files you moved: usage recorded since the update is
-only in them once its log is gone.
+to `tokenledger.db`. If `tokenledger.db.pre-codex-repair.bak-journal` is there, rename
+it to `tokenledger.db-journal`. Keep the files you moved: usage recorded since the
+update is only in them once its log is gone.
 
 ## Where the numbers bend
 

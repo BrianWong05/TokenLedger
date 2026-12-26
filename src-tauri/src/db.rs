@@ -1,4 +1,5 @@
 use crate::adapters::ctx::Composition;
+use crate::adapters::exec_class;
 use crate::types::{FileState, LimitReading, ModelScope, UsageEvent};
 use chrono::{DateTime, Local, LocalResult, TimeZone, Utc};
 use rusqlite::functions::FunctionFlags;
@@ -785,6 +786,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch(SCHEMA_V15)?;
         }
         if version < 16 {
+            if version >= 5 {
+                // This step removes the stored commands, and their text stays in the file.
+                conn.execute_batch(TO_VACUUM)?;
+            }
             conn.execute_batch(SCHEMA_V16)?;
         }
         if version < 17 {
@@ -1418,6 +1423,52 @@ pub fn add_ctx_exec_rows(
         }
     }
     tx.commit()
+}
+
+/// Stands for a rebuild of the file that is still to come: SQLite leaves the text of a
+/// removed row in it. Whatever cuts the rebuild short is made up for at the next start.
+const TO_VACUUM: &str = "CREATE VIEW IF NOT EXISTS to_vacuum AS SELECT 1";
+
+/// Puts the stored signatures under today's rule (ADR-0011), whichever version stored
+/// them, and then rebuilds the file.
+pub fn forget_commands(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let stored = tx
+            .prepare("SELECT rowid, exe, cmd FROM ctx_exec")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
+        let mut add = tx.prepare(
+            "INSERT INTO ctx_exec (source, source_file, day, kind, exe, cmd, est_tokens, calls) \
+             SELECT source, source_file, day, kind, ?2, ?3, est_tokens, calls \
+             FROM ctx_exec WHERE rowid = ?1 \
+             ON CONFLICT(source_file, day, kind, exe, cmd) DO UPDATE SET \
+               est_tokens = est_tokens + excluded.est_tokens, \
+               calls = calls + excluded.calls",
+        )?;
+        let mut remove = tx.prepare("DELETE FROM ctx_exec WHERE rowid = ?1")?;
+        for (id, exe, cmd) in stored {
+            let kept = exec_class::restated(&exe, &cmd);
+            if kept != (exe, cmd) {
+                tx.execute_batch(TO_VACUUM)?;
+                add.execute(params![id, kept.0, kept.1])?;
+                remove.execute([id])?;
+            }
+        }
+    }
+    tx.commit()?;
+
+    let pending = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'to_vacuum')";
+    if conn.query_row(pending, [], |r| r.get(0))? {
+        let vacuumed = conn.execute_batch("VACUUM");
+        // After a failure too: a full disk leaves half a VACUUM in the -wal file.
+        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        vacuumed?;
+        if !busy {
+            conn.execute_batch("DROP VIEW to_vacuum")?;
+        }
+    }
+    Ok(())
 }
 
 // Composition persistence lives here (not in adapters::ctx) so the pure math
@@ -2113,6 +2164,8 @@ mod tests {
             conn.query_row("SELECT COUNT(*) FROM scanned_files", [], |r| r.get(0)).unwrap();
         let tools: i64 = conn.query_row("SELECT COUNT(*) FROM ctx_tools", [], |r| r.get(0)).unwrap();
         let exec: i64 = conn.query_row("SELECT COUNT(*) FROM ctx_exec", [], |r| r.get(0)).unwrap();
+        // The commands it removed are still in the file: `forget_commands` has to rebuild it.
+        conn.query_row("SELECT * FROM to_vacuum", [], |_| Ok(())).unwrap();
         let skills: i64 =
             conn.query_row("SELECT COUNT(*) FROM ctx_skills_usage", [], |r| r.get(0)).unwrap();
         let owners: i64 =
@@ -3363,6 +3416,114 @@ mod tests {
         clear_ctx_exec_for_file(&conn, "f1.jsonl").unwrap();
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM ctx_exec", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn stored_signatures_come_under_todays_rule_and_add_up_where_two_meet() {
+        let (_dir, mut conn) = temp_db();
+        for (file, kind, exe, cmd, est, calls) in [
+            ("f1", "unknown", "python3", "python3 import os\nprint(1)", 100, 1),
+            ("f1", "unknown", "python3", "python3 import sys\nprint(2)", 40, 2),
+            ("f1", "unknown", "python3", "python3", 5, 1),
+            // Another kind and another log stay apart, and what is clean stays as it is.
+            ("f1", "compound", "python3", "python3 import os\nprint(1)", 13, 1),
+            ("f2", "unknown", "python3", "python3 import os\nprint(1)", 17, 1),
+            ("f2", "git_local", "git", "git add", 19, 1),
+            // `key=x/ab; ls` left part of the value as the program too.
+            ("f2", "compound", "ab;", "ab; ls", 23, 1),
+        ] {
+            let row = (kind.into(), exe.into(), cmd.into(), est, calls, 1_782_907_200);
+            add_ctx_exec_rows(&mut conn, "claude", file, &[row]).unwrap();
+        }
+        forget_commands(&mut conn).unwrap();
+        let rows: Vec<(String, String, String, i64, i64)> = conn
+            .prepare(
+                "SELECT source_file, kind, exe || '|' || cmd, est_tokens, calls FROM ctx_exec \
+                 ORDER BY 1, 2",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("f1", "compound", "python3|python3", 13, 1),
+                ("f1", "unknown", "python3|python3", 145, 4),
+                ("f2", "compound", "unknown|unknown", 23, 1),
+                ("f2", "git_local", "git|git add", 19, 1),
+                ("f2", "unknown", "python3|python3", 17, 1),
+            ]
+            .map(|(file, kind, cmd, est, calls)| (file.into(), kind.into(), cmd.into(), est, calls)),
+        );
+    }
+
+    /// Scripts as 0.4.7 stored them, over many pages of the file.
+    fn store_scripts(conn: &mut Connection) {
+        for n in 0..300 {
+            let cmd = format!("python3 # SECRET {n} {}", "x = y; ".repeat(n % 90));
+            let row = ("unknown".into(), "python3".into(), cmd, 10, 1, 1_782_907_200);
+            add_ctx_exec_rows(conn, "claude", "f1.jsonl", &[row]).unwrap();
+        }
+    }
+
+    /// Whether a script stands in the Ledger's files. It is open, as it is while the app runs.
+    fn secret_on_disk(conn: &Connection) -> bool {
+        let path = conn.path().unwrap();
+        [path.to_string(), format!("{path}-wal")]
+            .iter()
+            .any(|file| std::fs::read(file).unwrap().windows(6).any(|w| w == b"SECRET"))
+    }
+
+    #[test]
+    fn a_removed_script_leaves_the_files_too() {
+        let (_dir, mut conn) = temp_db();
+        store_scripts(&mut conn);
+        assert!(secret_on_disk(&conn));
+        forget_commands(&mut conn).unwrap();
+        assert!(!secret_on_disk(&conn));
+    }
+
+    #[test]
+    fn a_rebuild_that_was_cut_short_is_made_up_for_at_the_next_start() {
+        let (_dir, mut conn) = temp_db();
+        store_scripts(&mut conn);
+        // VACUUM attaches a database of its own. With no place left for one it fails, as it
+        // does on a full disk.
+        for n in 0..10 {
+            conn.execute_batch(&format!("ATTACH ':memory:' AS full{n}")).unwrap();
+        }
+        forget_commands(&mut conn).unwrap_err();
+        for n in 0..10 {
+            conn.execute_batch(&format!("DETACH full{n}")).unwrap();
+        }
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM ctx_exec").unwrap();
+        forget_commands(&mut conn).unwrap();
+        assert!(secret_on_disk(&conn), "the reader still needs the old pages");
+        drop(reader);
+        forget_commands(&mut conn).unwrap();
+        assert!(!secret_on_disk(&conn));
+    }
+
+    #[test]
+    fn a_clean_ledger_is_not_rebuilt_until_an_older_version_has_stored_a_script() {
+        let (_dir, mut conn) = temp_db();
+        // VACUUM counts the schema version up, and so do making and dropping the view.
+        let schema = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap()
+        };
+        let before = schema(&conn);
+        forget_commands(&mut conn).unwrap();
+        assert_eq!(schema(&conn), before);
+        store_scripts(&mut conn);
+        forget_commands(&mut conn).unwrap();
+        assert!(!secret_on_disk(&conn));
+        let before = schema(&conn);
+        forget_commands(&mut conn).unwrap();
+        assert_eq!(schema(&conn), before);
     }
 
     #[test]

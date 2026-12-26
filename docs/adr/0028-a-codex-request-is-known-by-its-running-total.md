@@ -82,6 +82,7 @@ The same scan corrects the days on which 0.4.6 and earlier froze the Flex rate f
 The repair is one transaction. Before its first change the whole Ledger is copied
 to `tokenledger.db.pre-codex-repair.bak` beside it. Where that fails nothing is
 changed and Codex is not scanned, because every Request would be booked a third
-time under its new name. The app neither overwrites the copy nor deletes it.
+time under its new name. The app neither overwrites the copy nor deletes it; it only
+takes out of it what the Ledger may not hold either (ADR-0011).
 Records that an older version of the app books afterwards are repaired by the
 next scan in the same way.

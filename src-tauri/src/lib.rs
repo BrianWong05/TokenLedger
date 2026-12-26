@@ -66,7 +66,7 @@ mod report;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use pricing::{ModelPricing, RatesPerTok};
@@ -748,6 +748,8 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let conn = db::open_db(&data_dir.join("tokenledger.db"))?;
+            // As `codex_repair::back_up` names it: beside the file itself, not beside a link to it.
+            let copy = format!("{}.pre-codex-repair.bak", conn.path().unwrap_or_default());
             // Opened second, after the first open has settled WAL mode and the
             // migrations — for this one both are no-ops.
             let read_conn = db::open_db(&data_dir.join("tokenledger.db"))?;
@@ -763,6 +765,19 @@ pub fn run() {
                 price_lookups: Mutex::new(Default::default()),
                 last_scan: AtomicI64::new(0),
                 ingest_rev: AtomicU64::new(0),
+            });
+
+            // Takes what earlier versions stored of commands out of the Ledger, and out of the
+            // copy that 0.4.7 left beside it (ADR-0011). The first time takes seconds: the scans
+            // wait for it, the window does not.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                if let Ok(mut db) = handle.state::<AppState>().db.lock() {
+                    let _ = db::forget_commands(&mut db);
+                }
+                // Without CREATE, so that no copy is made where there is none.
+                let _ = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .and_then(|mut copy| db::forget_commands(&mut copy));
             });
 
             tray::build(app.handle())?;

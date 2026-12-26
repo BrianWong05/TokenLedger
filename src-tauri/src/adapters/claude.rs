@@ -1058,6 +1058,30 @@ mod tests {
         assert_eq!((est3, calls3), (est1, calls1));
     }
 
+    #[test]
+    fn a_script_in_a_command_never_reaches_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("t.db");
+        let mut conn = open_db(&ledger).unwrap();
+        let root = dir.path().join("projects");
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        let tooluse = r#"{"type":"assistant","sessionId":"s","requestId":"r1","timestamp":"2026-07-01T10:00:00.000Z","cwd":"/p/x","message":{"id":"m1","model":"claude-opus-4-8","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"KEY=$(cat SECRET) python3 -c 'import os\nSECRET()'","description":"SECRET"}},{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"python3 -c 'import os\nSECRET()'"}}],"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        std::fs::write(root.join("x/s.jsonl"), format!("{tooluse}\n")).unwrap();
+
+        scan_claude(&mut conn, &root);
+
+        let kept: String = conn
+            .query_row(
+                "SELECT GROUP_CONCAT(cmd) FROM (SELECT cmd FROM ctx_exec ORDER BY cmd)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "python3,unknown", "both calls are counted");
+        drop(conn);
+        assert!(!std::fs::read(ledger).unwrap().windows(6).any(|w| w == b"SECRET"));
+    }
+
     // ---- pure parse_file core (no DB) ----
 
     #[test]
