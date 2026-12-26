@@ -117,6 +117,7 @@ describe('runDueLiveChecks', () => {
 describe('storedFailures', () => {
   it('replays only the verdicts the floor still holds, decoded', () => {
     const port = fakePort({
+      [LIVE_ENABLED_KEY]: 'true',
       [lastFailureKey('claude')]: 'signed-out',
       [lastCheckKey('claude')]: String(T0),
       [lastFailureKey('codex')]: 'error:exit 3',
@@ -129,5 +130,29 @@ describe('storedFailures', () => {
       claude: 'signed-out',
       codex: { detail: 'exit 3' },
     });
+  });
+
+  it('forgets a verdict the floor no longer holds, and only that one', () => {
+    const port = fakePort({
+      [LIVE_ENABLED_KEY]: 'true',
+      [lastFailureKey('claude')]: 'error:exit 3',
+      [lastCheckKey('claude')]: String(T0),
+      [lastFailureKey('copilot')]: "error:invalid header 'Authorization: token ghp_…'",
+      [lastCheckKey('copilot')]: String(T0 - LIVE_FLOOR_MS),
+    });
+    storedFailures(port, T0);
+    expect(port.store.get(lastFailureKey('claude'))).toBe('error:exit 3');
+    expect(port.store.get(lastFailureKey('copilot'))).toBe('');
+  });
+
+  it('forgets every verdict while live checks are off, however fresh', () => {
+    // What 0.4.7 leaves behind: its own yes does not count any more.
+    const port = fakePort({
+      'tl.limits.liveEnabled.3': 'true',
+      [lastFailureKey('copilot')]: "error:invalid header 'Authorization: token ghp_…'",
+      [lastCheckKey('copilot')]: String(T0),
+    });
+    expect(storedFailures(port, T0 + 1_000)).toEqual({});
+    expect(port.store.get(lastFailureKey('copilot'))).toBe('');
   });
 });

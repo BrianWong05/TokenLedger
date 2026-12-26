@@ -230,6 +230,12 @@ free space. If there is no room, the next start tries again.
 Your own backups and copies, and CSV files you exported, keep what they hold. If you
 gave one to somebody, replace the keys that may be in it.
 
+The error text on a Limits card could also quote a sign-in, for example a GitHub token
+from your environment with a line break in it, and the app kept that text in its web
+storage. Opening the Limits tab takes it out, but traces can stay in the storage's
+files until something else is written over them. If somebody saw such an error, or got
+a copy of those files, replace the token.
+
 If you had live limit checks on, they are off after this update until you enable them
 again on the Limits tab, because the question you said yes to has changed.
 
