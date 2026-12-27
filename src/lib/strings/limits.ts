@@ -14,8 +14,8 @@
 export const limits = {
   en: {
     'limits.title': 'Limits',
-    'limits.note':
-      'Vendor windows, not your spend · checked when you open this page or press Refresh',
+    'limits.note': 'Vendor windows, not your spend · live checks are on (turn off below)',
+    'limits.noteOff': 'Vendor windows, not your spend · live checks are off (turn on below)',
     'limits.refresh': 'Refresh',
     'limits.refreshing': 'Checking…',
     'limits.mode.left': 'Left',
@@ -60,8 +60,10 @@ export const limits = {
     'limits.resetUnknown': '-',
     'limits.spentUnknown': 'used up · {mark}',
 
-    'limits.checkedNow': 'checked just now',
-    'limits.checkedAgo': 'checked {t} ago',
+    // "updated", not "checked": Claude's statusline tap records on the live
+    // channel without a check, and goes on doing so with live checks off.
+    'limits.checkedNow': 'updated just now',
+    'limits.checkedAgo': 'updated {t} ago',
     // The card's one freshness line names the channel of the newest figure it
     // draws, and a desktop figure came from the app rather than from a check.
     'limits.desktopNow': 'from the {label} desktop app · just now',
@@ -82,20 +84,24 @@ export const limits = {
     'limits.nothingRecorded': 'No {label} activity recorded yet',
     'limits.nothingRecordedHint': 'Readings appear the first time a scan finds a request.',
 
-    // The opt-in empty state is the disclosure surface: it states exactly what
+    // The opt-in is the disclosure surface: it states exactly what
     // enabling does before any credential is read.
     'limits.optinTitle': 'See how much of your plan is left',
-    // Tool names stay general rather than listed: the card grid directly below
-    // already names each tool by icon and label, and a list would rot.
+    // Tool names stay general rather than listed: a list would rot. Copilot is
+    // named because its check can use a sign-in that no AI tool stored, and Grok
+    // below because its check can cost the sign-in (ADR-0019).
     'limits.optinBody':
-      "Each card shows a vendor window — how much of it is used and when it resets. Checking live keeps them current: TokenLedger reads the sign-ins your AI tools already store for you and asks each vendor — read-only — how much of each window you've used.",
+      "Each card shows a vendor window — how much of it is used and when it resets. Checking live keeps them current: TokenLedger reads the sign-ins your AI tools already store for you (for Copilot, also the GitHub CLI's or a GitHub token in your environment) and asks each vendor — read-only — how much of each window you've used.",
     // The old promise ("never changed, refreshed, or sent anywhere else") could
     // not survive the Google exchange (ADR-0020), so it is reframed to what is
     // actually true: the *saved* sign-in is untouched, and the disposable pass
     // the vendor's own client mints constantly is used once and never kept.
     'limits.optinBounds':
-      'Only when you open this page or press Refresh — never on a timer. Your saved sign-in is never changed, and never sent anywhere but the vendor it belongs to. Some tools need a fresh access pass first; TokenLedger gets one the way the tool itself does, uses it once, and never keeps it.',
+      'Only when you open or refresh this page or the Menu Bar Extra panel — never on a timer. Your saved sign-in is never changed, and never sent anywhere but the vendor it belongs to. Some tools need a fresh access pass first; TokenLedger gets one the way the tool itself does, uses it once, and never keeps it. After that, Grok may ask you to sign in again. You can turn this off here at any time.',
     'limits.optinButton': 'Enable live limit checks',
+    // What stands in the disclosure's place once it is accepted.
+    'limits.optoutNote': 'Live checks run when you open or refresh this page or the Menu Bar Extra panel.',
+    'limits.optoutButton': 'Turn off live limit checks',
 
     // ── the evidence line ──
     // The approximation marker is NOT in these templates. "≈" is drawn beside
@@ -138,7 +144,8 @@ export const limits = {
   },
   'zh-Hant': {
     'limits.title': '限額',
-    'limits.note': '供應商的用量窗口，並非你的花費 · 開啟此頁或按「重新查詢」時才查詢',
+    'limits.note': '供應商的用量窗口，並非你的花費 · 即時查詢已啟用（可在下方停用）',
+    'limits.noteOff': '供應商的用量窗口，並非你的花費 · 即時查詢未啟用（可在下方啟用）',
     'limits.refresh': '重新查詢',
     'limits.refreshing': '查詢中…',
     'limits.mode.left': '剩餘',
@@ -166,8 +173,8 @@ export const limits = {
     'limits.resetUnknown': '-',
     'limits.spentUnknown': '已用盡 · {mark}',
 
-    'limits.checkedNow': '剛剛查詢',
-    'limits.checkedAgo': '{t}前查詢',
+    'limits.checkedNow': '剛剛更新',
+    'limits.checkedAgo': '{t}前更新',
     'limits.desktopNow': '來自 {label} 桌面版 · 剛剛',
     'limits.desktopAgo': '來自 {label} 桌面版 · {t}前',
     'limits.observedAgo': '來自本機日誌 · 最後請求於 {t}前',
@@ -186,10 +193,12 @@ export const limits = {
 
     'limits.optinTitle': '看看方案還剩多少',
     'limits.optinBody':
-      '每張卡是一個供應商窗口——用了多少、幾時重置。即時查詢讓數字保持最新：TokenLedger 會讀取你的 AI 工具已為你儲存的登入，以唯讀方式向各自的供應商查詢各窗口的使用量。',
+      '每張卡是一個供應商窗口——用了多少、幾時重置。即時查詢讓數字保持最新：TokenLedger 會讀取你的 AI 工具已為你儲存的登入（查詢 Copilot 時，還可能讀取 GitHub CLI 的登入或環境變數中的 GitHub token），以唯讀方式向各自的供應商查詢各窗口的使用量。',
     'limits.optinBounds':
-      '只在開啟此頁或按「重新查詢」時查詢——絕不定時輪詢。你儲存的登入不會被修改，也不會傳送到它所屬供應商以外的任何地方。有些工具需要先換取臨時通行證；TokenLedger 會以該工具本身的做法換取一次，用完即棄，絕不保留。',
+      '只在你開啟此頁或選單列輔助程式的面板，或在其中一處重新整理時查詢——絕不定時輪詢。你儲存的登入不會被修改，也不會傳送到它所屬供應商以外的任何地方。有些工具需要先換取臨時通行證；TokenLedger 會以該工具本身的做法換取一次，用完即棄，絕不保留。Grok 之後可能會要求你重新登入。你可以隨時在此頁停用。',
     'limits.optinButton': '啟用即時限額查詢',
+    'limits.optoutNote': '開啟此頁或選單列輔助程式的面板，或在其中一處重新整理時，就會即時查詢。',
+    'limits.optoutButton': '停用即時限額查詢',
 
     // The evidence line, in the spec's approved Traditional Chinese. The count
     // has no plural to inflect, so both origin keys carry the one phrase.

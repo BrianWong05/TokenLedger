@@ -280,7 +280,7 @@ fn fetch(url: &str, access_token: &str, user_id: Option<&str>) -> Result<Value, 
             "{NOT_SIGNED_IN}: xAI rejected the saved Grok sign-in (401/403) — run `grok` once to renew it"
         )),
         Err(ureq::Error::Status(code, _)) => Err(format!("the vendor answered {code}")),
-        Err(err) => Err(format!("could not reach the vendor: {err}")),
+        Err(ureq::Error::Transport(failure)) => Err(limits_artifact::request_failure(&failure)),
     }
 }
 
@@ -343,6 +343,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(credential.client_id, "key-suffix-uuid");
+    }
+
+    #[test]
+    fn neither_a_token_that_cannot_be_sent_nor_a_password_in_the_address_is_quoted() {
+        // Neither gets as far as connecting: ureq looks at the headers first, then at
+        // the scheme. The address can come from GROK_CLI_CHAT_PROXY_BASE_URL.
+        for (url, token) in
+            [("https://vendor.invalid", "hunter2\nx"), ("nope://me:hunter2@vendor.invalid", "token")]
+        {
+            let error = fetch(url, token, None).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

@@ -161,7 +161,7 @@ describe('SettingsPage', () => {
     expect(c.querySelector('[aria-label="Launch at login"]')).not.toBeNull();
     expect(text).toContain('Version 1.4.2');
     expect(text).toContain('Check for updates');
-    expect(text).toContain('Nothing leaves this computer.');
+    expect(text).toContain("Price lookups tell OpenRouter which models you've used.");
   });
 
   it('keeps a pinned window-drag strip at the window top', async () => {

@@ -21,7 +21,8 @@ export type Mode = 'left' | 'used';
  * Four resolved card states. `nothing-recorded` is the `logs` analogue of
  * `signed-out`: a Source we can read but have never seen a request from. A card
  * always exists for a catalogued Source — a missing card would read as
- * "unsupported", which is a lie.
+ * "unsupported", which is a lie. Only `knownCards` leaves one out, while live
+ * checks are off.
  */
 export type CardState = 'live' | 'signed-out' | 'error' | 'nothing-recorded';
 
@@ -275,7 +276,9 @@ export function estimateView(
  * Window key → the label parts to render. The known Claude keys and Codex's
  * duration classes are named; a per-model window is DISCOVERED from the key's
  * own tail, so a `seven_day_zephyr` nobody has seen renders as "Zephyr" rather
- * than disappearing.
+ * than disappearing. Only that prefix makes such a window weekly: a key of no
+ * known form, like Copilot's `premium_requests`, renders by its own words and
+ * claims no period.
  *
  * A key may carry a **pool** ahead of a colon — `gemini:w300`. Antigravity is
  * the first Source where the pool is a genuine second axis rather than a slot:
@@ -293,6 +296,7 @@ export function windowLabel(
 ):
   | { kind: 'session' | 'weekly' | 'weeklyCredits' | 'monthlyCredits'; pool?: string; model?: undefined }
   | { kind: 'model'; model: string; pool?: string }
+  | { kind: 'unnamed'; text: string; pool?: string }
   | { kind: 'other'; minutes: string; pool?: string } {
   const split = key.indexOf(':');
   if (split > 0) {
@@ -310,7 +314,7 @@ export function windowLabel(
   // being guessed into a lane it may not belong to.
   const minutes = /^w(\d+)$/.exec(key);
   if (minutes) return { kind: 'other', minutes: minutes[1] };
-  return { kind: 'model', model: capitalize(key) };
+  return { kind: 'unnamed', text: capitalize(key) };
 }
 
 function capitalize(s: string): string {
@@ -437,6 +441,35 @@ export function cards(
       ...(failure && failure !== 'signed-out' ? { detail: failure.detail } : {}),
     };
   });
+}
+
+/**
+ * The cards while live checks are off, never agreed to or turned off again: only
+ * what is known without asking a vendor. No verdict applies, because no sign-in
+ * is being tried, and a Usage Reset count goes to unknown. A window whose reset
+ * has passed is left out rather than drawn as unused: only a `logs` figure can
+ * stand for that, because a request made on this computer would have been
+ * logged. A row read an hour or more before the card's newest is left out too:
+ * the card has one line to date its figures, and some of Claude's weeks come only
+ * from a live check. A Source left without a figure gets no card, since nobody
+ * looks for its sign-in then.
+ */
+export function knownCards(stored: SourceLimits[], nowSec: number, mode: Mode): CardView[] {
+  const known = stored.map((s) => {
+    const windows = s.windows.filter(
+      (w) =>
+        drawsWindow(s.source, w.windowKey, s.plan) &&
+        (w.via === 'logs' || w.resetsAt === null || w.resetsAt > nowSec),
+    );
+    // No later than now: a clock that ran ahead must not make the others look old.
+    const newest = Math.min(nowSec, Math.max(...windows.map((w) => w.observedAt)));
+    return {
+      ...s,
+      usageResetsAvailable: null,
+      windows: windows.filter((w) => newest - w.observedAt < 3600),
+    };
+  });
+  return cards(known, nowSec, mode).filter((c) => c.windows.length > 0);
 }
 
 /**

@@ -517,7 +517,7 @@ fn post_to(
             }
             Err(format!("the vendor answered {code} to {method}{reason}"))
         }
-        Err(err) => Err(format!("could not reach the vendor: {err}")),
+        Err(ureq::Error::Transport(failure)) => Err(limits_artifact::request_failure(&failure)),
     }
 }
 
@@ -955,6 +955,14 @@ mod tests {
         ] {
             assert_eq!(secret_in(&image(&body)), None, "{body}");
         }
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_is_not_quoted() {
+        // ureq looks at the headers before it connects.
+        let error = post_to("https://vendor.invalid/v1", "hunter2\nx", "method", &json!({}), UA_APP)
+            .unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ and estimated cost across the AI coding agents and assistants on your machine �
 **Kilo**, **Zed**, **pi**, **Oh My Pi**, **WorkBuddy**, **CodeBuddy**, and
 **Qoder** — by parsing each tool's local logs into a normalized SQLite ledger.
 
-**Status: 0.4.7.** Driven daily on macOS. Windows and Linux build and pass the
+**Status: 0.4.8.** Driven daily on macOS. Windows and Linux build and pass the
 full test suite in CI (run on demand), but have had no real-world use yet —
 expect rough edges there, and please report them.
 
@@ -29,8 +29,8 @@ expect rough edges there, and please report them.
   Bash commands. Reported for Claude Code, Codex, Grok Build, pi, Oh My Pi,
   and Qoder; the sub-figures are size estimates, labeled as such, while the
   headline splits are exact.
-- **Estimated cost** from public API list prices (LiteLLM's pricing
-  database), with a bundled offline snapshot and user-editable per-model
+- **Estimated cost** from public API list prices (LiteLLM and OpenRouter),
+  with a bundled offline snapshot and user-editable per-model
   price overrides for self-hosted models (entered as `$ / 1M tokens`).
 - **Durable history** — the SQLite database is a permanent ledger. It
   outlives the source logs (Claude Code prunes transcripts after ~30 days by
@@ -49,7 +49,7 @@ an invoice.
 | Tab | What's on it |
 |---|---|
 | **Overview** | Everything above, over a date window and source selection you choose — plus **Export** (the whole selected window written to one sectioned CSV), **Trend** (enlarges into its own window, bucket size, and per-bucket CSV export), **Activity** (a 12-month heatmap that enlarges into a rotatable 3D landscape), and **Profile** (the window's models ranked across every source, top five with the rest one click away). Activity deliberately ignores the date window and source selection; Profile follows the window but never the source selection. |
-| **Limits** | Vendor usage windows as percentages used or left, with reset times. Live checks for Claude, Codex, Copilot, Grok, and Antigravity require a one-time opt-in, reuse each tool's saved sign-in, and run when you open the tab or press **Refresh**. Claude's card can also fill without one — see [Claude Limits without a live check](#claude-limits-without-a-live-check). |
+| **Limits** | Vendor usage windows as percentages used or left, with reset times. Live checks for Claude, Codex, Copilot, Grok, and Antigravity are off until you enable them, reuse each tool's saved sign-in, and run when you open or refresh this tab or the Menu Bar Extra panel; a button under the cards turns them off again. Claude's card can also fill without one — see [Claude Limits without a live check](#claude-limits-without-a-live-check). |
 | **Pricing** | Every model seen in the ledger with its resolved list price, the catalog it came from, and any override you've set |
 | **Settings** | Theme (system / light / dark), language (English / 繁體中文), display currency at a fixed exchange rate, launch at login, window and Menu Bar Extra scan intervals, panel limit-card visibility/order and collapsed meters, daily update checks with in-app or OS notices plus download/restart controls, and **Custom range presets** — up to four of your own beside the four that ship, each a rolling *last N days* or a completed calendar period. Add one, reorder them by dragging (or with the arrows), retype a rolling one's day count, remove any; each row shows the dates it currently resolves to, and the picker lists them in the order you put them in. |
 
@@ -70,7 +70,7 @@ meters appear, and the order they stack.
 
 Grab the build for your platform from
 [Releases](https://github.com/BrianWong05/TokenLedger/releases/latest). Whichever
-one you take, it updates itself from then on.
+one you take, it offers you each later version itself: press **Update** to install it.
 
 | Platform | Download | Before it runs |
 |---|---|---|
@@ -125,35 +125,63 @@ opt-in, no credential, and no network request:
 
 TokenLedger reads your prompts, the models' responses, thinking, images, tool
 arguments, and tool-result bodies — it has to, because sizing them is how the
-context breakdown works. **None of that content is written to the database.** It
-is measured and discarded.
+context breakdown works. **Apart from what is listed below, none of that content
+is written to the database.** It is measured and discarded.
 
 What the database does hold:
 
 - token counts, request counts, and byte-derived size estimates
-- model names, session identifiers, and dates
-- absolute paths you already know: the working directory a request came from,
-  and the log file it was read out of
+- model names, session and request identifiers, and dates and times
+- paths you already know: the working directory a request or session came from,
+  the log files that were read, and the `MEMORY.md` memory files Claude Code read
 - the *names* of tools, MCP servers, skills, and subagents invoked
-- for Claude Code's Bash drill-down only, a two-word command signature — the
-  executable plus its first non-flag argument. `git commit`, `npm install`, and
-  yes, `cat ~/clients/acme/prod.env`. That second word is a real exposure and it
-  is deliberate; see
+- for Hermes, the provider's name and full web address, with a key if it holds one
+- for a WorkBuddy session that has no log, its title, which can say what you
+  worked on
+- the history of your limits: percentages, reset times, your plan and, for Claude
+  Code and Codex, the identifier of your account — not an email address, and never
+  a sign-in
+- your settings, the prices you set, and the public price lists
+- for Claude Code's Bash drill-down only, a command signature of at most two
+  words — the executable, plus its first non-flag argument if that is a plain
+  name or path. `git commit`, `npm install`, and yes,
+  `cat ~/clients/acme/prod.env`. Scripts, sentences, `https://` addresses and
+  values assigned to variables are left out, and so is whatever `echo`, `grep`,
+  `sed`, `curl` and a few others are given. That second word is a real exposure
+  and it is deliberate — after a flag it can even be a password; see
   [ADR-0011](docs/adr/0011-the-ledger-persists-names-never-content.md) for the
   trade-off and its bounds.
 
-Nothing about you leaves the machine by default. The app itself makes exactly
-three outbound requests, all fetches of public data: LiteLLM's price list and
-OpenRouter's model list for pricing, and the GitHub release manifest for
-updates. One optional feature reaches further and asks first: enabling **live
+Files beside the database repeat some of this: the folder `limits` holds your plan
+and account identifier, `openrouter_publishers.json` the models you have used, and
+`tokenledger.db.pre-codex-repair.bak`, if it is there, a whole earlier copy. The app's
+web storage, also on your computer, keeps your view choices, whether live limit checks
+are on and, for each tool, when the last one ran and what error it gave. **Decrypt** on
+the Overview writes a file beside each of Antigravity's encrypted sessions, with its
+identifiers, project folder, model names, times and token counts.
+
+Your logs never leave the machine, and neither do your prompts, paths, token
+counts, or costs. The names of the models you have used do: to price them, the app
+asks OpenRouter about each one that is on OpenRouter's own list, about once a day,
+and no setting turns that off. A name that is not on the list is never sent.
+Otherwise the app itself only fetches public files that are the same for everybody:
+LiteLLM's price list (`raw.githubusercontent.com`), OpenRouter's model list
+(`openrouter.ai`), and the release manifest (`github.com`), plus the new version
+once you press **Update**. None of these requests carries a sign-in or an ID, but
+each server sees your IP address.
+
+One optional feature reaches further and asks first: enabling **live
 limit checks** on the Limits tab runs a separate companion process that presents
 the sign-in each tool already stores to its own vendor — Claude Code's to
-`api.anthropic.com`, Codex's to `chatgpt.com`, Copilot's to `api.github.com`,
-Grok's to `cli-chat-proxy.grok.com`, Antigravity's to Google — read-only, only
-when you open that page or press Refresh, never on a timer, to ask how much of
-each rolling window you have used.
-Until you press that button, no credential is read and no authenticated request
-exists, and **no companion ever writes your sign-in files.** Most present a
+`api.anthropic.com`, Codex's to `chatgpt.com`, Copilot's (or the GitHub CLI's, or a
+GitHub token in your environment) to `api.github.com`, Grok's to
+`cli-chat-proxy.grok.com` (and, to renew an expired one, to `auth.x.ai`),
+Antigravity's to Google — read-only, only when you open or refresh that tab or the
+Menu Bar Extra panel, never on a timer, to ask how much of each rolling window you
+have used. Once you turn them off again on the same tab, no new check starts; one
+already running finishes. Until you enable them, no credential is read and no
+authenticated request exists, and **no companion ever writes your sign-in files.**
+Most present a
 still-valid token untouched. Two may need a fresh one first: Antigravity's Google
 sign-in works on hourly passes, so the companion mints one the way Antigravity
 itself does — used once, never stored, your saved sign-in unaltered; and Grok's
@@ -205,6 +233,34 @@ mode — `~/Library/Application Support/com.brianwong.tokenledger/` on macOS,
 `%APPDATA%\com.brianwong.tokenledger\` on Windows,
 `~/.local/share/com.brianwong.tokenledger/` on Linux.
 
+### Updating from 0.4.7 or earlier
+
+0.4.7 and earlier stored more of a Bash command than the two words described under
+[Privacy](#privacy): a whole script given to `python3 -c`, for example, what `grep`
+searched for, or the key in `API_KEY=… npm test` or in a header for `curl`. The
+first start of a later version takes that out of the database, and out of
+`tokenledger.db.pre-codex-repair.bak` if that copy is there
+([ADR-0011](docs/adr/0011-the-ledger-persists-names-never-content.md)). A plain word
+or two can stay where the stored text does not show that it came from a script, a
+search or a value. None of this changes a token count, but some commands are now listed
+as `unknown`.
+
+Both files are rewritten for this, so that the text does not stay behind in them.
+That takes a few seconds and, while it runs, about twice the size of the database in
+free space. If there is no room, the next start tries again.
+
+Your own backups and copies, and CSV files you exported, keep what they hold. If you
+gave one to somebody, replace the keys that may be in it.
+
+The error text on a Limits card could also quote a sign-in, for example a GitHub token
+from your environment with a line break in it, and the app kept that text in its web
+storage on your computer. Opening the Limits tab takes it out, but traces can stay in
+the storage's files until something else is written over them. If somebody saw such an
+error, or got a copy of those files, replace the token.
+
+If you had live limit checks on, they are off after this update until you enable them
+again on the Limits tab, because the question you said yes to has changed.
+
 ### Updating from 0.4.6 or earlier
 
 0.4.6 and earlier counted many Codex requests two or more times. The first scan
@@ -223,8 +279,11 @@ to go back, so delete it whenever you like.
 To go back, quit TokenLedger and install 0.4.6, because every later version
 corrects a restored copy at its next scan. Then move `tokenledger.db`,
 `tokenledger.db-wal` and `tokenledger.db-shm` to another folder and rename the copy
-to `tokenledger.db`. Keep the files you moved: usage recorded since the update is
-only in them once its log is gone.
+to `tokenledger.db`. If `tokenledger.db.pre-codex-repair.bak-journal` is there, rename
+it to `tokenledger.db-journal`. Keep the files you moved: usage recorded since the
+update is only in them once its log is gone. If you ever enabled live limit checks in
+0.4.7 or earlier, 0.4.6 runs them again, even if you have turned them off since, and it
+has no button to turn them off.
 
 ## Where the numbers bend
 
@@ -245,12 +304,12 @@ distort something in a way worth knowing before you trust a figure.
   under their own task. A Hermes too old to keep per-Model usage (before its
   schema v20) falls back to the session rollup: the session's first Model, and
   the day the session started.
-- **Google Antigravity counts as one source, and sees only its SQLite
+- **Google Antigravity counts as one source, and by itself sees only its SQLite
   Sessions.** Its IDE and CLI keep separate Session databases; both
   are read and reported under a single Antigravity source rather than split.
   Sessions Antigravity stores as encrypted `.pb` files — the IDE's
-  current default — are unreadable offline and contribute nothing; see
-  `docs/source-evidence/antigravity.md`.
+  current default — count only after you press **Decrypt** on the Overview
+  while Antigravity is running; see `docs/source-evidence/antigravity.md`.
 - **Claude Code rolls worktrees up.** A git worktree is attributed to its parent
   repository rather than appearing as a project of its own.
 - **Codex leaves some of its own work out.** The running total that TokenLedger
@@ -311,9 +370,11 @@ that is also present in CLI storage is one Usage Record rather than two.
 CLI roots follow the documented override order `CLINE_DATA_DIR`, then
 `CLINE_SANDBOX_DATA_DIR`, then `~/.cline/data`.
 Blank and whitespace-only values are ignored. Cline's cache-write counter has
-no TTL, so it is normalized to the 5-minute Cache write category. Missing
-Model or relative Project values remain unavailable; no conversation content is
-stored, and TokenLedger never starts, controls, or authenticates Cline.
+no TTL, so it is normalized to the 5-minute Cache write category. If the records of
+an editor task name no Model or Project, TokenLedger takes the text between `<model>`
+tags and the working directory from its saved conversation; nothing else of a
+conversation is stored. Missing Model or relative Project values remain unavailable,
+and TokenLedger never starts, controls, or authenticates Cline.
 
 ## OpenCode
 

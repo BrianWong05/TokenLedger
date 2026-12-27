@@ -49,3 +49,35 @@ arguments, a fetched URL, a file's contents, or a prompt excerpt re-litigates
 this decision and needs its own ADR — the test is whether the stored string's
 size is fixed by the classifier or by the user's data. Adding a Source needs no
 new machinery: emit counts, identifiers, paths, and names.
+
+## Amendment (2026-12-26)
+
+0.4.7 and earlier did not bound the signature. A quoted script is one word to a
+shell, so `python3 -c "…"` stored all of it. An assignment in front of the program was
+kept as the first word, so `API_KEY=… npm test` stored the key. And the word splitter
+knows quotes but nothing else of the shell, so that part of an assigned value or of a
+`$(…)` could be taken for the program or its argument. Now the words themselves are
+bounded:
+
+- A word is kept only if it is plain: ASCII letters, digits and `._-/~@+` (and the
+  colon of `C:/`), at most 32 characters, or 200 in a path.
+- Reading stops at a word that has other shell syntax in it, because nobody can tell
+  which words after it are still the command's own.
+- An assignment is never a word of a signature.
+- `echo`, `printf`, `grep`, `egrep`, `fgrep`, `rg`, `sed`, `awk`, `perl`, `jq`, `curl`
+  and `wget` stand alone. What they are given first is text, a pattern, a script or a
+  web address. So does `export`, after which the old signatures hold words of a value.
+- Without a plain program the signature is `unknown`.
+
+The exposure that stays is one plain word. It can be the value of a flag: `mysql
+--password hunter2` is stored as `mysql hunter2`.
+
+Every start puts the stored signatures under the same rule, because an older version
+of the app may have run in between. They are rewritten in place: the remedy named
+under Consequences does not hold, as the app offers no way to clear scan state, and a
+rescan cannot rebuild the rows of a log that is gone. Where an old signature shows
+that its program may be part of a value, it becomes `unknown`. Where nothing shows
+that a word was content, that one plain word stays: `key=ab/cd && ls` left `cd`, and
+`python3 -<<EOF` the first word of the script. SQLite leaves the text of a removed
+row in the file, so after a change the file is rebuilt (`VACUUM`), and so is the copy
+that 0.4.7 left beside it (ADR-0028).

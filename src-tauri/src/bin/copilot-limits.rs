@@ -63,12 +63,8 @@ fn limits_export(body: &Value, fetched_at: i64) -> Result<LimitsExport, String> 
 }
 
 fn credential() -> Result<String, String> {
-    for name in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(token) = std::env::var(name) {
-            if !token.trim().is_empty() {
-                return Ok(token);
-            }
-        }
+    if let Some(token) = environment_token(|name| std::env::var(name).ok()) {
+        return Ok(token);
     }
     if let Some(token) = copilot_cli_credential() {
         return Ok(token);
@@ -88,6 +84,16 @@ fn credential() -> Result<String, String> {
     Err(format!(
         "{NOT_SIGNED_IN}: no Copilot or GitHub sign-in found — run `copilot login` or `gh auth login`"
     ))
+}
+
+/// Without the line break or the blanks a token may have been pasted with, because
+/// a header cannot carry a line break.
+fn environment_token(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .filter_map(read)
+        .map(|token| token.trim().to_string())
+        .find(|token| !token.is_empty())
 }
 
 fn copilot_cli_credential() -> Option<String> {
@@ -197,7 +203,7 @@ fn fetch(token: &str) -> Result<Value, String> {
             "{NOT_SIGNED_IN}: GitHub rejected the saved sign-in (401/403) — run `copilot login` or `gh auth login`"
         )),
         Err(ureq::Error::Status(status, _)) => Err(format!("the vendor answered {status}")),
-        Err(error) => Err(format!("could not reach the vendor: {error}")),
+        Err(ureq::Error::Transport(failure)) => Err(limits_artifact::request_failure(&failure)),
     }
 }
 
@@ -299,6 +305,31 @@ mod tests {
             1_786_579_200
         )
         .is_err());
+    }
+
+    #[test]
+    fn the_first_token_in_the_environment_is_taken_without_what_surrounds_it() {
+        let token = |variables: &[(&str, &str)]| {
+            environment_token(|name| {
+                variables.iter().find(|(n, _)| *n == name).map(|(_, value)| value.to_string())
+            })
+        };
+        assert_eq!(
+            token(&[("GITHUB_TOKEN", "third"), ("GH_TOKEN", " second\r\n")]).as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            token(&[("COPILOT_GITHUB_TOKEN", " \n"), ("GITHUB_TOKEN", "third")]).as_deref(),
+            Some("third")
+        );
+        assert_eq!(token(&[("GH_TOKEN", "")]), None);
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_is_not_quoted() {
+        // ureq looks at the headers before it connects.
+        let error = fetch("hunter2\nx").unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

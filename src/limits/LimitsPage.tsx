@@ -15,7 +15,7 @@ import { pluralSuffix, useT } from '../lib/i18n';
 import { fill, formatApproxTokens } from '../lib/format';
 import { sourceIcon } from '../overview/icons';
 import type { SourceLimits } from '../types';
-import { cards, durationParts, freshness, nextDueAt, planLabel, windowLabel, type CardView, type EstimateView, type Mode, type WindowView, resetLabel } from './limits.derive';
+import { cards, durationParts, freshness, knownCards, nextDueAt, planLabel, windowLabel, type CardView, type EstimateView, type Mode, type WindowView, resetLabel } from './limits.derive';
 import { tauriLimits, LIVE_ENABLED_KEY, MODE_KEY, type LimitsPort } from './limits';
 import { runDueLiveChecks, storedFailures, type LiveFailure } from './limits.live';
 
@@ -113,7 +113,7 @@ export default function LimitsPage({
   // Page open: read the stored series always. The live check gates itself on
   // the stored opt-in (runDueLiveChecks), so no credential is read before the
   // disclosure has been accepted — the stored key is the one source of truth,
-  // and `liveEnabled` state only picks which surface renders.
+  // and `liveEnabled` state only picks what the page draws.
   useEffect(() => {
     reload();
     checkLive();
@@ -142,10 +142,19 @@ export default function LimitsPage({
     checkLive();
   };
 
-  const enableLive = () => {
-    port.write(LIVE_ENABLED_KEY, 'true');
-    setLiveEnabled(true);
-    checkLive();
+  // The page follows what the store kept, not what was pressed: a store that
+  // refused the write must not read as off while both surfaces go on checking.
+  // A check already running ends by itself.
+  const switchLive = (on: boolean) => {
+    port.write(LIVE_ENABLED_KEY, String(on));
+    setLiveEnabled(port.read(LIVE_ENABLED_KEY) === 'true');
+    // The page may have stood open for hours: since then an old verdict on a
+    // sign-in may have run out, and a window may have reset.
+    if (on) {
+      checkLive();
+      setFailures(storedFailures(port, now()));
+    }
+    reload();
   };
 
   const pick = (next: Mode) => {
@@ -153,7 +162,10 @@ export default function LimitsPage({
     port.write(MODE_KEY, next);
   };
 
-  const views = useMemo(() => cards(stored, nowSec, mode, failures), [stored, nowSec, mode, failures]);
+  const views = useMemo(
+    () => (liveEnabled ? cards(stored, nowSec, mode, failures) : knownCards(stored, nowSec, mode)),
+    [liveEnabled, stored, nowSec, mode, failures],
+  );
 
   // One timer for the nearest due evaluation (`nextDueAt`, unit-tested with the
   // rest of the derivation): it re-reads the stored Readings and nothing else —
@@ -176,7 +188,7 @@ export default function LimitsPage({
           controls does not start a drag */}
       <div className="tl-lim-toolbar" data-tauri-drag-region>
         <h1>{t('limits.title')}</h1>
-        <span className="tl-lim-note">{t('limits.note')}</span>
+        <span className="tl-lim-note" role="status">{t(liveEnabled ? 'limits.note' : 'limits.noteOff')}</span>
         <span className="tl-lim-spacer" data-tauri-drag-region />
         <div className="tl-lim-mode" role="group" aria-label={t('limits.title')}>
           {(['left', 'used'] as Mode[]).map((m) => (
@@ -192,18 +204,29 @@ export default function LimitsPage({
           ))}
         </div>
         <button type="button" className="tl-lim-refresh" onClick={refresh} disabled={checking > 0}>
-          {t(checking > 0 ? 'limits.refreshing' : 'limits.refresh')}
+          {/* with live checks off the press is an ordinary scan and says so */}
+          {liveEnabled
+            ? t(checking > 0 ? 'limits.refreshing' : 'limits.refresh')
+            : t(checking > 0 ? 'header.scanning' : 'header.rescan')}
         </button>
       </div>
 
+      <div className="tl-lim-grid">
+        {views.map((card) => (
+          <Card key={card.source} card={card} mode={mode} nowSec={nowSec} t={t} onRetry={() => checkLive()} />
+        ))}
+      </div>
       {liveEnabled ? (
-        <div className="tl-lim-grid">
-          {views.map((card) => (
-            <Card key={card.source} card={card} mode={mode} nowSec={nowSec} t={t} onRetry={() => checkLive()} />
-          ))}
+        // The button comes first: at the far end of its line it lay where the
+        // disclosure's button had been, under the second click of a double-click.
+        <div className="tl-lim-cardnote">
+          <button type="button" className="tl-lim-ghost" onClick={() => switchLive(false)}>
+            {t('limits.optoutButton')}
+          </button>
+          <span className="hint">{t('limits.optoutNote')}</span>
         </div>
       ) : (
-        <OptIn t={t} onEnable={enableLive} />
+        <OptIn t={t} onEnable={() => switchLive(true)} />
       )}
     </div>
   );
@@ -244,7 +267,7 @@ function Card({
         )}
         {fresh && (
           // Every key takes what it needs from the same two facts and ignores
-          // the rest: "checked just now" interpolates neither, the desktop copy
+          // the rest: "updated just now" interpolates neither, the desktop copy
           // names the Source, and the aged copies take the duration. Only the
           // logs card's day-old figures go amber.
           <span className={'tl-lim-fresh' + (fresh.key === 'observedOld' ? ' old' : '')}>
@@ -308,6 +331,7 @@ function Row({ w, source, mode, t }: { w: WindowView; source: string; mode: Mode
             {label.kind === 'weeklyCredits' && t('limits.win.weeklyCredits')}
             {label.kind === 'monthlyCredits' && t('limits.win.monthlyCredits')}
             {label.kind === 'other' && fill(t('limits.win.other'), { n: label.minutes })}
+            {label.kind === 'unnamed' && label.text}
             {label.kind === 'model' && (
               <>
                 {label.model}
@@ -478,10 +502,10 @@ function Trouble({ card, t, onRetry }: { card: CardView; t: T; onRetry: () => vo
   );
 }
 
-// The disclosure. It replaces the whole card area on first visit, states exactly
-// what enabling does and what it will not do, and gates only `live` acquisition —
-// `logs` Readings have been flowing from ordinary scans all along, so a Source
-// like Codex may already have history the moment this is dismissed.
+// The disclosure. It stands under the cards whenever live checks are off, states
+// exactly what enabling does and what it will not do, and gates only `live`
+// acquisition — `logs` Readings have been flowing from ordinary scans all along,
+// so a Source like Codex may already have its card above it.
 function OptIn({ t, onEnable }: { t: T; onEnable: () => void }) {
   return (
     <div className="tl-lim-optin">

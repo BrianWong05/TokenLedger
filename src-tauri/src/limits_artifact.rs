@@ -288,6 +288,27 @@ pub fn read(dir: &Path, source: &str) -> Option<LimitsExport> {
     (supported_schema(export.schema) && export.source == source).then_some(export)
 }
 
+/// Why a request failed, as the line a card shows and web storage keeps. It is put
+/// together here because ureq's own text gives two things away: it opens with the
+/// whole address, which for Grok can come from the environment with a password in
+/// it, and it quotes a header it refuses to send, which is what carries the sign-in.
+pub fn request_failure(failure: &ureq::Transport) -> String {
+    // A header is refused before there is an address to name. What a Companion does
+    // not spell out itself in a header comes from the sign-in.
+    if failure.kind() == ureq::ErrorKind::BadHeader && failure.url().is_none() {
+        return "the sign-in holds a character that a request cannot carry, so nothing was sent"
+            .to_string();
+    }
+    let mut line = format!("could not reach the vendor: {}", failure.kind());
+    if let Some(message) = failure.message() {
+        line += &format!(": {message}");
+    }
+    if let Some(reason) = std::error::Error::source(failure) {
+        line += &format!(": {reason}");
+    }
+    line
+}
+
 /// A vendor response's structure, values mostly redacted — every Companion's
 /// `--shape` diagnostic. Keys, numbers, booleans, and short enum-ish strings
 /// print; anything longer (tokens, uuids, prose) reduces to its length, so a
@@ -576,6 +597,52 @@ mod tests {
         // The staging name a rename-write passes through is not an export.
         assert_eq!(source_key(Path::new("/tmp/claude.tokenledger-limits.json.part")), None);
         assert_eq!(source_key(Path::new("/tmp/claude.json")), None);
+    }
+
+    #[test]
+    fn a_failed_request_gives_away_neither_the_sign_in_nor_the_address() {
+        // None of these gets as far as connecting: ureq looks at the headers first,
+        // then at the address, then at its scheme.
+        let failure =
+            |request: ureq::Request| request.call().unwrap_err().into_transport().unwrap();
+        for (failure, told) in [
+            (
+                failure(ureq::get("https://vendor.invalid").set("x-sign-in", "hunter2\nx")),
+                "the sign-in holds a character that a request cannot carry, so nothing was sent",
+            ),
+            (
+                failure(ureq::get("nope://me:hunter2@vendor.invalid/?key=hunter2")),
+                "could not reach the vendor: Unknown Scheme: unknown scheme 'nope'",
+            ),
+        ] {
+            assert!(failure.to_string().contains("hunter2"), "ureq itself tells: {failure}");
+            assert_eq!(request_failure(&failure), told);
+        }
+        // The cause stays, down to the underlying error's own words.
+        assert_eq!(
+            request_failure(&failure(ureq::get("vendor"))),
+            "could not reach the vendor: Bad URL: failed to parse URL: RelativeUrlWithoutBase: \
+             relative URL without a base"
+        );
+    }
+
+    #[test]
+    fn an_answer_with_too_many_headers_is_not_blamed_on_the_sign_in() {
+        use std::io::{Read, Write};
+        // ureq calls this a bad header as well.
+        let vendor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", vendor.local_addr().unwrap());
+        let answering = std::thread::spawn(move || {
+            let (mut stream, _) = vendor.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\n{}\r\n", "x: y\r\n".repeat(101)).unwrap();
+        });
+        let failure = ureq::get(&address).call().unwrap_err().into_transport().unwrap();
+        answering.join().unwrap();
+        assert_eq!(
+            request_failure(&failure),
+            "could not reach the vendor: Bad Header: more than 100 header fields in response"
+        );
     }
 
     #[test]

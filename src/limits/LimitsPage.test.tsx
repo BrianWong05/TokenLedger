@@ -177,12 +177,19 @@ const GROK_CREDITS: SourceLimits = {
 };
 
 describe('the opt-in disclosure', () => {
-  it('replaces the card area on first visit and reads no credential', async () => {
-    const port = fakePort({ store: {}, list: () => Promise.resolve([CODEX_WEEKLY]) });
+  it('stands under what is already known on first visit, and reads no credential', async () => {
+    const port = fakePort({ store: {}, list: () => Promise.resolve([CLAUDE_DESKTOP]) });
     const c = await mount(port);
 
     expect(c.querySelector('.tl-lim-optin')).not.toBeNull();
-    expect(cardEls(c)).toHaveLength(0);
+    // One card, not five: nobody has looked for the other sign-ins, so "Sign-in
+    // unavailable" would be a guess and "Check again" a dead button.
+    expect(cardEls(c).map((el) => el.querySelector('.tl-lim-name')?.textContent)).toEqual(['Claude']);
+    expect(c.querySelector('.tl-lim-trouble')).toBeNull();
+    expect(
+      cardEls(c)[0].compareDocumentPosition(c.querySelector('.tl-lim-optin')!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(port.liveCalls).toEqual([]);
     // The bounds are part of the disclosure, not a footnote to add later.
     expect(c.querySelector('.tl-lim-optin .bounds')?.textContent).toMatch(/never on a timer/);
@@ -194,10 +201,10 @@ describe('the opt-in disclosure', () => {
   });
 
   it('asks again after the consent bump, and never reads the orphaned key', async () => {
-    // A user who accepted `.2` — whose disclosure promised a sign-in is never
-    // refreshed, which the Google exchange broke — sees the disclosure again.
+    // A user who accepted `.3` — whose disclosure said only this page checks,
+    // while the Menu Bar Extra panel did too — sees the disclosure again.
     const port = fakePort({
-      store: { 'tl.limits.liveEnabled.2': 'true' },
+      store: { 'tl.limits.liveEnabled.3': 'true' },
       list: () => Promise.resolve([ANTIGRAVITY_LIVE]),
     });
     const c = await mount(port);
@@ -214,12 +221,144 @@ describe('the opt-in disclosure', () => {
     await settle();
 
     expect(port.store[LIVE_ENABLED_KEY]).toBe('true');
-    expect(LIVE_ENABLED_KEY).toBe('tl.limits.liveEnabled.3');
+    expect(LIVE_ENABLED_KEY).toBe('tl.limits.liveEnabled.4');
     expect(port.liveCalls).toEqual(LIVE_SOURCES);
     expect(c.querySelector('.tl-lim-optin')).toBeNull();
     // Codex readings flowed from ordinary scans all along, so its card already
     // has history the moment the disclosure is dismissed.
     expect(rows(cardFor(c, 'Codex'))).toHaveLength(1);
+  });
+});
+
+describe('turning live checks off', () => {
+  // Found by its role: the pressed button goes, so a screen reader hears of the
+  // switch only from here.
+  const note = (c: HTMLElement) => c.querySelector('.tl-lim-toolbar [role="status"]')!.textContent;
+  const turnOff = (c: HTMLElement) =>
+    act(async () => btn(c, 'Turn off live limit checks').click());
+
+  it('stops every check at once and on every later visit, while scans carry on', async () => {
+    let scans = 0;
+    const port = fakePort({
+      list: () => Promise.resolve([CLAUDE_DESKTOP]),
+      scan: () => { scans += 1; return Promise.resolve(null); },
+    });
+    const c = await mount(port);
+    expect(port.liveCalls).toEqual(LIVE_SOURCES);
+
+    // Past the floor, so nothing but the switch can be what holds a check back.
+    clock += 61_000;
+    await turnOff(c);
+    expect(port.store[LIVE_ENABLED_KEY]).toBe('false');
+    await act(async () => btn(c, 'Rescan').click());
+    await settle();
+    expect(scans).toBe(1);
+
+    const again = await remount(port, clock + 61_000);
+    expect(again.querySelector('.tl-lim-optin')).not.toBeNull();
+    expect(rows(cardFor(again, 'Claude'))).toHaveLength(1);
+    expect(port.liveCalls).toEqual(LIVE_SOURCES);
+  });
+
+  it('says which state it is in, and never "checked" or "checking" while off', async () => {
+    const port = fakePort({
+      list: () => Promise.resolve([CLAUDE_LIVE]),
+      scan: () => new Promise(() => {}),
+    });
+    const c = await mount(port);
+    expect(note(c)).toMatch(/live checks are on \(turn off below\)$/);
+    expect(btn(c, 'Refresh')).toBeDefined();
+    // First on its line, so a double-click on Enable cannot land on it.
+    expect(btn(c, 'Turn off live limit checks').previousElementSibling).toBeNull();
+
+    await turnOff(c);
+    // On the pinned bar, because the disclosure can land below the fold.
+    expect(note(c)).toMatch(/live checks are off \(turn on below\)$/);
+    expect(btn(c, 'Turn off live limit checks')).toBeUndefined();
+    expect(btn(c, 'Enable live limit checks')).toBeDefined();
+    // Claude's statusline tap records on the live channel without a check.
+    expect(cardFor(c, 'Claude').querySelector('.tl-lim-fresh')?.textContent).toBe('updated just now');
+
+    await act(async () => btn(c, 'Rescan').click());
+    expect(btn(c, 'Scanning…')).toBeDefined();
+  });
+
+  it('reads the same in Traditional Chinese', async () => {
+    const c = await mount(fakePort({ list: () => Promise.resolve([CLAUDE_LIVE]) }), NOW_MS, 'zh-Hant');
+    expect(note(c)).toMatch(/即時查詢已啟用（可在下方停用）$/);
+    await act(async () => btn(c, '停用即時限額查詢').click());
+    expect(note(c)).toMatch(/即時查詢未啟用（可在下方啟用）$/);
+    expect(btn(c, '啟用即時限額查詢')).toBeDefined();
+    expect(btn(c, '重新掃描')).toBeDefined();
+    expect(cardFor(c, 'Claude').querySelector('.tl-lim-fresh')?.textContent).toBe('剛剛更新');
+  });
+
+  it('buys no check inside the floor by going off and on', async () => {
+    const port = fakePort();
+    const c = await mount(port);
+    await turnOff(c);
+    await act(async () => btn(c, 'Enable live limit checks').click());
+    await settle();
+    expect(port.store[LIVE_ENABLED_KEY]).toBe('true');
+    expect(port.liveCalls).toEqual(LIVE_SOURCES);
+  });
+
+  it('keeps quiet about a check that was still running at the press', async () => {
+    let fail = (_: Error) => {};
+    const [session, ...later] = CLAUDE_LIVE.windows;
+    const port = fakePort({
+      list: () => Promise.resolve([{ ...CLAUDE_LIVE, windows: [{ ...session, resetsAt: NOW }, ...later] }]),
+      checkLive: (source) =>
+        source === 'claude' ? new Promise((_, reject) => { fail = reject; }) : Promise.resolve(),
+    });
+    const c = await mount(port);
+    const drawn = () =>
+      cardEls(c).map((el) => [el.querySelector('.tl-lim-name')?.textContent, rows(el).length]);
+    await turnOff(c);
+    expect(drawn()).toEqual([['Claude', 2]]);
+    await act(async () => fail(new Error('not signed in: no sign-in found')));
+    await settle();
+    expect(drawn()).toEqual([['Claude', 2]]);
+  });
+
+  it('goes by the clock at the press, on a page that has stood open for hours', async () => {
+    const port = fakePort({
+      store: {
+        [LIVE_ENABLED_KEY]: 'true',
+        [lastFailureKey('claude')]: 'signed-out',
+        [lastCheckKey('claude')]: String(NOW_MS),
+      },
+      list: () => Promise.resolve([CLAUDE_LIVE]),
+      checkLive: () => new Promise(() => {}),
+    });
+    const c = await mount(port);
+    expect(cardFor(c, 'Claude').querySelector('.tl-lim-trouble')).not.toBeNull();
+
+    // The Session has reset since, and the floor no longer holds the verdict.
+    clock += 4 * HOUR * 1000;
+    await turnOff(c);
+    expect(rows(cardFor(c, 'Claude'))).toHaveLength(2);
+    await act(async () => btn(c, 'Enable live limit checks').click());
+    expect(cardFor(c, 'Claude').querySelector('.tl-lim-trouble')).toBeNull();
+  });
+
+  it('never reads as off while the store still says on', async () => {
+    let asked = 0;
+    const port = fakePort({
+      checkLive: () => {
+        asked += 1;
+        return Promise.reject(new Error('could not reach the vendor'));
+      },
+    });
+    port.write = () => {}; // a store that refuses the write, floor stamps included
+    const c = await mount(port);
+    const before = asked;
+    await turnOff(c);
+    await settle();
+    expect(note(c)).toMatch(/live checks are on \(turn off below\)$/);
+    expect(btn(c, 'Turn off live limit checks')).toBeDefined();
+    expect(asked, 'the press itself asks nobody').toBe(before);
+    expect(cardFor(c, 'Claude').querySelector('.tl-lim-trouble.error')).not.toBeNull();
   });
 });
 
@@ -237,12 +376,12 @@ describe('card states', () => {
     const claude = cardFor(c, 'Claude');
     expect(claude.className).not.toMatch(/off/);
     expect(claude.querySelector('.tl-lim-plan')?.textContent).toBe('Team 5x');
-    expect(claude.querySelector('.tl-lim-fresh')?.textContent).toBe('checked just now');
+    expect(claude.querySelector('.tl-lim-fresh')?.textContent).toBe('updated just now');
     expect(rows(claude)).toHaveLength(3);
 
     // Codex checks live now too; its stored readings' age is the fetch age.
     expect(cardFor(c, 'Codex').querySelector('.tl-lim-fresh')?.textContent).toBe(
-      'checked 3h ago',
+      'updated 3h ago',
     );
     const resets = cardFor(c, 'Codex').querySelector('.tl-lim-usage-resets')!;
     expect(resets.textContent).toBe('↻1 Usage Reset');
@@ -325,7 +464,7 @@ describe('card states', () => {
       trouble.compareDocumentPosition(heldRows[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     // The freshness line dates the held figures — the age IS the explanation.
-    expect(claude.querySelector('.tl-lim-fresh')?.textContent).toBe('checked 3h ago');
+    expect(claude.querySelector('.tl-lim-fresh')?.textContent).toBe('updated 3h ago');
   });
 
   it('renders a refused credential as sign-in unavailable, not as a failure', async () => {
@@ -580,6 +719,19 @@ describe('bars', () => {
     expect(model.querySelector('.tl-lim-label')?.textContent).toBe('ZephyrWeekly');
   });
 
+  it('claims no period for a window whose key names none', async () => {
+    const c = await mount(fakePort({
+      list: () => Promise.resolve([{
+        source: 'copilot',
+        plan: 'individual_pro',
+        usageResetsAvailable: null,
+        windows: [{ windowKey: 'premium_requests', windowMinutes: null, usedPct: 25, resetsAt: NOW + 9 * DAY, observedAt: NOW, via: 'live', estimate: makeFakeEstimate() }],
+      }]),
+    }));
+    expect(rows(cardFor(c, 'Copilot'))[0].querySelector('.tl-lim-label')?.textContent)
+      .toBe('Premium requests');
+  });
+
   it('names the pool on every Antigravity bar, since the duration alone addresses two', async () => {
     const c = await mount(fakePort({ list: () => Promise.resolve([ANTIGRAVITY_LIVE]) }));
     const card = cardFor(c, 'Antigravity');
@@ -623,7 +775,7 @@ describe('bars', () => {
     // Grok is a `live` Source now, so the freshness line reads as a fetch age —
     // the reading may be the Companion's or the last logged one, but the card is
     // labelled live either way (the Codex model).
-    expect(grok.querySelector('.tl-lim-fresh')?.textContent).toBe('checked 3h ago');
+    expect(grok.querySelector('.tl-lim-fresh')?.textContent).toBe('updated 3h ago');
   });
 
   it('renders a used-up window as spent', async () => {

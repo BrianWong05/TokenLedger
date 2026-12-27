@@ -622,7 +622,9 @@ fn fetch(url: &str, access_token: &str) -> Result<Value, String> {
             Err(ureq::Error::Status(code, _)) => {
                 return Err(format!("the vendor answered {code}"))
             }
-            Err(err) => return Err(format!("could not reach the vendor: {err}")),
+            Err(ureq::Error::Transport(failure)) => {
+                return Err(limits_artifact::request_failure(&failure))
+            }
         }
     }
 }
@@ -1376,6 +1378,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("five_hour", 36.0), ("seven_day", 31.0), ("seven_day_fable", 41.0)],
         );
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_is_not_quoted() {
+        // ureq looks at the headers before it connects.
+        let error = fetch("https://vendor.invalid", "hunter2\nx").unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

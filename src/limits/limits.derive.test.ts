@@ -3,7 +3,7 @@ import type { LimitWindow, SourceLimits } from '../types';
 import type { LimitEstimateEvaluation } from '../bindings/LimitEstimateEvaluation';
 import { makeFakeEstimate, makeReadyEstimate } from './limits.fake';
 import {
-  cards, durationParts, framedPct, freshness, limitsSources, nextDueAt, panelCardOrder,
+  cards, durationParts, framedPct, freshness, knownCards, limitsSources, nextDueAt, panelCardOrder,
   panelCardRows, panelWindows, parsePanelCardPick, parsePanelPicks, planLabel,
   primaryWindows, tone, windowLabel, windowView,
   resetLabel,
@@ -160,6 +160,18 @@ describe('window labels', () => {
     expect(windowLabel('seven_day_opus')).toEqual({ kind: 'model', model: 'Opus' });
     // Never a fixed list: a window nobody has seen before still renders.
     expect(windowLabel('seven_day_zephyr')).toEqual({ kind: 'model', model: 'Zephyr' });
+  });
+
+  it('claims no period for a key of no known form', () => {
+    expect(windowLabel('premium_requests', 'copilot')).toEqual({
+      kind: 'unnamed',
+      text: 'Premium requests',
+    });
+    // Claude's desktop app names this one, and nobody says how long it runs.
+    expect(windowLabel('omelette_promotional')).toEqual({
+      kind: 'unnamed',
+      text: 'Omelette promotional',
+    });
   });
 
   it('keeps an unrecognised Codex duration as its raw minutes', () => {
@@ -395,6 +407,56 @@ describe("Codex's 30-day window", () => {
     const grok = cards([held('grok', [win({ windowKey: 'w43200', windowMinutes: 43200 })], 'super')], NOW, 'left')
       .find((c) => c.source === 'grok')!;
     expect(grok.windows.map((w) => w.key)).toEqual(['w43200']);
+  });
+});
+
+describe('what is known without a live check', () => {
+  it('leaves out a window whose reset has passed, unless its figure came from logs', () => {
+    // A `logs` window counts as unused after its reset: a request made on this
+    // computer would have been logged. Nobody has asked the vendor about the other
+    // two since.
+    const [card] = knownCards([held('claude', [
+      win({ windowKey: 'a', via: 'live', resetsAt: NOW }),
+      win({ windowKey: 'b', via: 'desktop', resetsAt: NOW - HOUR }),
+      win({ windowKey: 'c', via: 'live', resetsAt: NOW + 1 }),
+      win({ windowKey: 'd', via: 'desktop', resetsAt: null }),
+      win({ windowKey: 'e', via: 'logs', resetsAt: NOW - HOUR }),
+    ])], NOW, 'left');
+    expect(card.windows.map((w) => [w.key, w.pctShown])).toEqual([['c', 41], ['d', 41], ['e', 100]]);
+  });
+
+  it("leaves out a row the card's one line would date wrongly", () => {
+    // Only a live check reports the Fable week. The desktop app keeps the other
+    // two current, and their age is the one the card prints.
+    const [card] = knownCards([held('claude', [
+      win({ windowKey: 'five_hour', via: 'desktop', observedAt: NOW - 240 }),
+      win({ windowKey: 'seven_day', via: 'live', observedAt: NOW - 240 - HOUR + 1 }),
+      win({ windowKey: 'seven_day_fable', via: 'live', observedAt: NOW - 240 - HOUR }),
+    ])], NOW, 'left');
+    expect(card.windows.map((w) => w.key)).toEqual(['five_hour', 'seven_day']);
+  });
+
+  it('measures that by a row the card draws, and by no clock that ran ahead', () => {
+    const drawn = (windows: LimitWindow[]) =>
+      knownCards([held('codex', windows, 'plus')], NOW, 'left').map((c) => c.windows.map((w) => w.key));
+    const month = win({ windowKey: 'w43200', windowMinutes: 43200, observedAt: NOW - 60 });
+    expect(drawn([win({ windowKey: 'w10080', observedAt: NOW - 2 * DAY }), month])).toEqual([['w10080']]);
+    expect(drawn([
+      win({ windowKey: 'w300', observedAt: NOW - 60 }),
+      win({ windowKey: 'w10080', observedAt: NOW + 7 * HOUR }),
+    ])).toEqual([['w300', 'w10080']]);
+  });
+
+  it('draws only Sources with a figure, dated by it, and confirms no Usage Reset', () => {
+    const known = knownCards([
+      held('codex', [
+        win({ windowKey: 'w300', resetsAt: NOW - 30, observedAt: NOW - 60 }),
+        win({ windowKey: 'w10080', observedAt: NOW - 2 * HOUR }),
+      ], 'plus', 2),
+      held('grok', [win({ resetsAt: NOW - 1 })]),
+    ], NOW, 'left');
+    expect(known.map((c) => [c.source, c.state, c.plan, c.observedAt, c.usageResetsAvailable]))
+      .toEqual([['codex', 'live', 'plus', NOW - 2 * HOUR, null]]);
   });
 });
 

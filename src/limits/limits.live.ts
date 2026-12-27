@@ -86,13 +86,20 @@ export function runDueLiveChecks(
  * the codec `runDueLiveChecks` writes. Only a verdict inside the floor may be
  * replayed: past it the next person-asked moment will check again anyway, and
  * a stale verdict would meanwhile suppress held Readings — showing
- * yesterday's blip as a current fact.
+ * yesterday's blip as a current fact. While live checks are off, none is drawn
+ * at all. What is not replayed is forgotten here, which also removes the text
+ * that 0.4.7 and earlier kept: it could quote the sign-in, and live checks are
+ * off after the update from there.
  */
 export function storedFailures(port: LimitsPort, nowMs: number): Record<string, LiveFailure> {
+  const off = port.read(LIVE_ENABLED_KEY) !== 'true';
   const remembered: Record<string, LiveFailure> = {};
   for (const { meta } of limitsSources()) {
-    if (nowMs - Number(port.read(lastCheckKey(meta.key)) ?? 0) >= LIVE_FLOOR_MS) continue;
     const value = port.read(lastFailureKey(meta.key));
+    if (off || nowMs - Number(port.read(lastCheckKey(meta.key)) ?? 0) >= LIVE_FLOOR_MS) {
+      if (value) port.write(lastFailureKey(meta.key), '');
+      continue;
+    }
     if (value === 'signed-out') remembered[meta.key] = 'signed-out';
     else if (value?.startsWith(ERROR_FAILURE_PREFIX)) {
       remembered[meta.key] = { detail: value.slice(ERROR_FAILURE_PREFIX.length) };

@@ -22,10 +22,10 @@ import { hotkeyHint, isHotkey } from '../lib/hotkeys';
 import { panelModel, periodWindows, seriesBucket, type PanelModel, type Period } from './panelModel';
 import { tauriLedger, type LedgerPort } from '../overview/ledger';
 import { tauriSettings, type SettingsPort } from '../settings/settings';
-import { tauriLimits, MODE_KEY, PANEL_CARDS_KEY, PANEL_WINDOWS_KEY, type LimitsPort } from '../limits/limits';
+import { tauriLimits, LIVE_ENABLED_KEY, MODE_KEY, PANEL_CARDS_KEY, PANEL_WINDOWS_KEY, type LimitsPort } from '../limits/limits';
 import { runDueLiveChecks, storedFailures, type LiveFailure } from '../limits/limits.live';
 import {
-  cards, durationParts, panelCardOrder, panelWindows, parsePanelCardPick,
+  cards, durationParts, knownCards, panelCardOrder, panelWindows, parsePanelCardPick,
   parsePanelPicks, planLabel, windowLabel,
   type Mode as LimitsMode, type ParsedWindow, type WindowView,
   resetLabel,
@@ -609,12 +609,17 @@ export default function TrayPanel({
   // this panel draws — the two webviews share the store but not its events.
   const panelPicks = parsePanelPicks(limits.read(PANEL_WINDOWS_KEY));
   const panelCardPick = parsePanelCardPick(limits.read(PANEL_CARDS_KEY));
+  // While live checks are off an open asks no vendor, so these cards hold only
+  // what is known without asking, and each says how old that is.
+  const liveOn = limits.read(LIVE_ENABLED_KEY) === 'true';
   const catalogCards = useMemo(
     () =>
-      cards(limitsStored, limitsNow, limitsMode, limitsFailures).filter(
-        (c) => c.windows.length > 0,
-      ),
-    [limitsStored, limitsNow, limitsMode, limitsFailures],
+      liveOn
+        ? cards(limitsStored, limitsNow, limitsMode, limitsFailures).filter(
+            (c) => c.windows.length > 0,
+          )
+        : knownCards(limitsStored, limitsNow, limitsMode),
+    [liveOn, limitsStored, limitsNow, limitsMode, limitsFailures],
   );
   const limitCards = panelCardOrder(
     catalogCards.map((c) => c.source),
@@ -889,6 +894,11 @@ export default function TrayPanel({
                   <span className="tp-limcard-name">{card.meta.label}</span>
                   {plan && <span className="tp-limcard-plan">{plan}</span>}
                   <span className="tp-spacer" />
+                  {!liveOn && card.observedAt !== null && (
+                    <span className="tp-limcard-age">
+                      {limitDuration(Math.max(1, (limitsNow - card.observedAt) / 60))} ago
+                    </span>
+                  )}
                   <svg
                     className={open ? 'tp-limcard-chev open' : 'tp-limcard-chev'}
                     width="12"

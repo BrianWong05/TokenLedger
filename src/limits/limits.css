@@ -96,8 +96,9 @@
   border-radius: var(--radius);
   padding: 20px 22px;
 }
-/* A Source we can see but have no figures for is dimmed, not hidden: a missing
-   card would read as "unsupported", which is a lie. */
+/* While live checks are on, a Source we can see but have no figures for is
+   dimmed, not hidden: a missing card would read as "unsupported", which is a
+   lie. */
 .tl-lim-card.off {
   opacity: 0.75;
 }
@@ -346,6 +347,7 @@
 }
 /* The trouble that kept its bars: one muted line under the rows with the way
    back beside it, rather than the block that replaces a card's whole body.
+   The page puts the same line under the grid while live checks are on.
    (`.tl-lim-note` is the toolbar's, and means something else.) */
 .tl-lim-cardnote {
   display: flex;

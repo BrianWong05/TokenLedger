@@ -1,5 +1,5 @@
-// Token-wise port of TokenTracker's exec classifiers (categorizer-utils.js:
-// inferExecCommandKind / getExecutableName / sanitizeCommandSignature).
+// Token-wise port of TokenTracker's exec classifier (categorizer-utils.js:
+// inferExecCommandKind). What is kept of a command is our own rule (ADR-0011).
 // The regex table is re-expressed over whitespace tokens (trailing ;&|
 // trimmed per token); rule ORDER is preserved — the git/http "anywhere"
 // rules fire before file_mutation/shell_inspect/compound. The unit tests
@@ -17,6 +17,11 @@ fn shell_words(cmd: &str) -> Vec<String> {
                     quote = None;
                 } else if q == '"' && c == '\\' {
                     if let Some(n) = chars.next() {
+                        // A shell drops it only before these. Where it stays, the word is
+                        // opaque: `bash -lc "A=x\ y ls"`.
+                        if !"$`\"\\".contains(n) {
+                            cur.push(c);
+                        }
                         cur.push(n);
                     }
                 } else {
@@ -24,9 +29,10 @@ fn shell_words(cmd: &str) -> Vec<String> {
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                // After a backslash a quote opens nothing: `'it'\''s'`.
+                if (c == '"' || c == '\'') && !cur.ends_with('\\') {
                     quote = Some(c);
-                } else if c.is_whitespace() {
+                } else if c.is_ascii_whitespace() {
                     if !cur.is_empty() {
                         out.push(std::mem::take(&mut cur));
                     }
@@ -57,46 +63,71 @@ fn unwrap_shell(words: Vec<String>) -> Vec<String> {
     words
 }
 
-fn basename(w: &str) -> String {
-    w.rsplit('/').next().unwrap_or(w).to_string()
+fn basename(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
 }
 
-fn is_var_assign(w: &str) -> bool {
-    match w.find('=') {
-        None => false,
-        Some(eq) => {
-            let name = &w[..eq];
-            !name.is_empty()
-                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
-                && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        }
+// `shell_words` knows quotes and nothing else of the shell. From a word with other
+// syntax in it on, nobody can tell which words are still the command's own:
+// `A=$(grep x f)`, `A=1;echo x`, `A=x\ y ls`, `cat -<<EOF`.
+fn opaque(w: &str) -> bool {
+    tok(w).contains(['(', '`', '{', '<', '>', ';', '&', '|', '\\', '#'])
+}
+
+// All the Ledger may keep of a word (ADR-0011): a plain name of up to 32 characters or
+// a path of up to 200. ASCII, because a Chinese sentence has no spaces to tell it by.
+fn plain(w: &str) -> Option<&str> {
+    let w = tok(w);
+    let max = if w.contains('/') { 200 } else { 32 };
+    let fits = w.char_indices().all(|(i, c)| {
+        // The colon of `C:/Users` is part of a path.
+        c.is_ascii_alphanumeric() || "._-/~@+".contains(c) || (i == 1 && w[i..].starts_with(":/"))
+    });
+    (fits && !w.is_empty() && !w.starts_with('-') && w.len() <= max).then_some(w)
+}
+
+// The program's name, and that name plus the first argument that is neither a flag nor
+// an assignment, where that is plain.
+fn signature<'a>(words: impl Iterator<Item = &'a str>) -> (String, String) {
+    let mut words = words.take_while(|w| !opaque(w));
+    // `FOO=1 git add` runs git.
+    let first = words.find(|w| !w.contains('=') && !tok(w).is_empty()).unwrap_or_default();
+    let Some(exe) = plain(basename(first)) else {
+        return ("unknown".to_string(), "unknown".to_string());
+    };
+    // Text, a pattern, a script or a web address comes first here. After `export` an
+    // earlier version could store a word of the value: `export K=$(grep x f)`.
+    let content = matches!(
+        exe,
+        "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk" | "perl" | "jq"
+            | "curl" | "wget" | "export"
+    );
+    // `ls; rm x`: the next word is another command's.
+    let ends = tok(first) != first;
+    // `make CC=gcc all`, but not the `=` of `KEY = x` or of an address with a query.
+    let assigns = |w: &str| w.split_once('=').is_some_and(|(name, _)| plain(name).is_some());
+    match words.find(|w| !w.starts_with('-') && !assigns(w)).and_then(plain) {
+        Some(arg) if !content && !ends => (exe.to_string(), format!("{exe} {arg}")),
+        _ => (exe.to_string(), exe.to_string()),
     }
 }
 
 pub fn exec_exe(cmd: &str) -> String {
-    let words = unwrap_shell(shell_words(cmd));
-    // Skip leading VAR= assignments (e.g. `env FOO=1 git add` -> `git`) to
-    // find the real executable. exec_cmd keeps words[0] verbatim by design.
-    match words.iter().find(|w| !w.is_empty() && !is_var_assign(w)) {
-        Some(w) => basename(w),
-        None => "unknown".to_string(),
-    }
+    signature(unwrap_shell(shell_words(cmd)).iter().map(String::as_str)).0
 }
 
 pub fn exec_cmd(cmd: &str) -> String {
-    let words = unwrap_shell(shell_words(cmd));
-    if words.is_empty() {
-        return "unknown".to_string();
-    }
-    let exe = basename(&words[0]);
-    let sub = words
-        .iter()
-        .skip(1)
-        .find(|w| !w.is_empty() && !w.starts_with('-') && !is_var_assign(w));
-    match sub {
-        Some(s) => format!("{exe} {s}"),
-        None => exe,
-    }
+    signature(unwrap_shell(shell_words(cmd)).iter().map(String::as_str)).1
+}
+
+/// The same for a pair that 0.4.7 or an earlier version stored. The command line is gone,
+/// so `exe` and what follows it in `cmd` stand for its words. Those versions could take
+/// part of an assigned value for the program: `k=ab/cd; ls` left `cd;` as `exe`, and
+/// `K=$(grep ab f)` left `ab`, after a `cmd` that opens with `K=$(grep`.
+pub fn restated(exe: &str, cmd: &str) -> (String, String) {
+    let arg = cmd.strip_prefix(exe).and_then(|rest| rest.strip_prefix(' '));
+    let value = plain(exe) != Some(exe) || (arg.is_none() && cmd.split(' ').any(opaque));
+    signature([exe].into_iter().chain(arg).filter(|_| !value))
 }
 
 // Trailing shell punctuation glued to a token ("ls;", "grep|") must not
@@ -231,13 +262,121 @@ mod tests {
         assert_eq!(exec_cmd("git add ."), "git add");
         assert_eq!(exec_cmd("npx vitest run"), "npx vitest");
         assert_eq!(exec_cmd("cargo test --release e2e"), "cargo test");
-        // Faithful port: TZ=UTC is words[0] (not an unwrap prefix), so it IS
-        // the "executable"; the signature scanner then finds "npm" as the
-        // first non-flag, non-VAR= subcommand. Same for the env variant,
-        // which unwraps "env" and leaves TZ=UTC in front.
-        assert_eq!(exec_cmd("TZ=UTC npm test"), "TZ=UTC npm");
-        assert_eq!(exec_cmd("env TZ=UTC npm test"), "TZ=UTC npm");
+        assert_eq!(exec_cmd("TZ=UTC npm test"), "npm test");
+        assert_eq!(exec_cmd("env TZ=UTC npm test"), "npm test");
         assert_eq!(exec_cmd("sqlite3"), "sqlite3");
-        assert_eq!(exec_cmd("grep -rn foo src"), "grep foo");
+        assert_eq!(exec_cmd("grep -rn foo src"), "grep");
+    }
+
+    fn signature_of(cmd: &str) -> (String, String) {
+        (exec_exe(cmd), exec_cmd(cmd))
+    }
+
+    #[test]
+    fn a_signature_is_a_program_and_one_plain_argument() {
+        let longest = ["a".repeat(32), format!("/{}", "a".repeat(199))];
+        for (cmd, exe, arg) in [
+            ("cat -n ~/a-client/prod_1.env", "cat", "~/a-client/prod_1.env"),
+            ("cat 'C:/Users/me/a+b@2.txt'", "cat", "C:/Users/me/a+b@2.txt"),
+            ("KEY='two words' key=1 ; /usr/bin/git status; ls", "git", "status"),
+            ("make CC=gcc all", "make", "all"),
+            ("bash -lc \"KEY=\\\"two words\\\" git status\"", "git", "status"),
+            ("cd; ls", "cd", ""),
+            ("a:b", "unknown", ""),
+            ("X=$(date) run", "unknown", ""),
+            (&format!("run {}", longest[0]), "run", &longest[0]),
+            (&format!("run {}a", longest[0]), "run", ""),
+            (&format!("run {}", longest[1]), "run", &longest[1]),
+            (&format!("run {}a", longest[1]), "run", ""),
+            (&format!("{}a", longest[0]), "unknown", ""),
+        ] {
+            let kept = signature_of(cmd);
+            assert_eq!(kept, (exe.to_string(), format!("{exe} {arg}").trim().to_string()), "{cmd}");
+            assert_eq!(restated(&kept.0, &kept.1), kept, "it would be rewritten at every start");
+        }
+        for c in " !\"#$%&()*,:;<=>?[\\]^`{|}".chars() {
+            assert_eq!(exec_cmd(&format!("run 'a{c}b'")), "run", "{c:?} is not plain");
+        }
+    }
+
+    #[test]
+    fn no_content_of_a_command_reaches_its_signature() {
+        for cmd in [
+            "python3 -c 'import os; SECRET()'",
+            "python3 -c 'import os' SECRET",
+            "python3 -c SECRET=1",
+            "python3 -c 'x = 1' SECRET",
+            "python3 - <<EOF\nSECRET words\nEOF",
+            "python3 -<<EOF\nSECRET words\nEOF",
+            "node -e \"\nSECRET\n\"",
+            "open https://x.example/SECRET",
+            "open 'https://x.example/?a=b' SECRET",
+            "say \u{6703}\u{8b70}SECRET",
+            // An assigned value, and what a shell would still count as part of one.
+            "KEY=SECRET run",
+            "KEY = SECRET",
+            "KEY =SECRET",
+            "key='my SECRET words' run",
+            "key=ab/SECRET; run",
+            "KEY=ab/SECRET== run",
+            "KEY=$(grep SECRET f) run",
+            "KEY=`grep SECRET f` run",
+            "KEY=(a SECRET b) run",
+            "KEY=${A:-x SECRET y} run",
+            "KEY=a\\ b/SECRET run",
+            "bash -lc \"KEY=a\\ SECRET run\"",
+            "bash -lc \"KEY=a\\\nSECRET run\"",
+            "KEY=a\u{3000}SECRET run",
+            "KEY='it'\\''s SECRET words' run",
+            "bash -lc 'A=\"'\\''$B'\\''\" KEY=\"my SECRET words\" run'",
+            "KEY=<(cat SECRET f) run",
+            "KEY=1 >a/SECRET run",
+            // The command after a glued separator, whose name is not seen.
+            "KEY=1;echo SECRET",
+            "KEY=1&&echo SECRET",
+            "run -q|grep SECRET",
+            "#a/SECRET words\nrun",
+            "a/-pSECRET",
+            "echo SECRET",
+            "printf SECRET",
+            "/usr/bin/grep -rn SECRET src",
+            "egrep SECRET f",
+            "fgrep SECRET f",
+            "rg SECRET",
+            "sed s/SECRET/x/ f",
+            "awk SECRET f",
+            "perl -pe s/SECRET/x/ f",
+            "jq .SECRET f",
+            "curl x.example/SECRET",
+            "wget x.example/SECRET",
+        ] {
+            let kept = signature_of(cmd);
+            assert!(!kept.0.contains("SECRET") && !kept.1.contains("SECRET"), "{cmd}: {kept:?}");
+            assert_eq!(restated(&kept.0, &kept.1), kept, "it would be rewritten at every start");
+        }
+    }
+
+    #[test]
+    fn a_pair_of_an_earlier_version_comes_under_the_same_rule() {
+        for (exe, cmd, kept) in [
+            ("git", "git add", ("git", "git add")),
+            ("ls;", "ls; echo", ("unknown", "unknown")),
+            ("cat", "cat /a/b;", ("cat", "cat /a/b")),
+            ("python3", "python3 import os\nprint(1)", ("python3", "python3")),
+            ("grep", "grep SECRET", ("grep", "grep")),
+            // `export KEY=$(grep SECRET f)`
+            ("export", "export SECRET", ("export", "export")),
+            // `KEY=ab/SECRET== python3 x.py`
+            ("python3", "SECRET== python3", ("python3", "python3")),
+            // `key=SECRET; ls`, `key=ab/SECRET; ls`, `KEY=$(grep SECRET f)`
+            ("key=SECRET;", "key=SECRET; ls", ("unknown", "unknown")),
+            ("SECRET;", "SECRET; ls", ("unknown", "unknown")),
+            ("SECRET", "KEY=$(grep SECRET", ("unknown", "unknown")),
+            ("unknown", "unknown", ("unknown", "unknown")),
+        ] {
+            let now = restated(exe, cmd);
+            assert_eq!((now.0.as_str(), now.1.as_str()), kept, "{cmd}");
+            assert_eq!(restated(&now.0, &now.1), now, "it would be rewritten at every start");
+        }
     }
 }

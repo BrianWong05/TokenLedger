@@ -167,7 +167,7 @@ fn fetch(credential: &Credential) -> Result<Value, String> {
             "{NOT_SIGNED_IN}: Codex rejected the saved sign-in (401/403) — run `codex` once to renew it"
         )),
         Err(ureq::Error::Status(code, _)) => Err(format!("the vendor answered {code}")),
-        Err(err) => Err(format!("could not reach the vendor: {err}")),
+        Err(ureq::Error::Transport(failure)) => Err(limits_artifact::request_failure(&failure)),
     }
 }
 
@@ -368,6 +368,14 @@ mod tests {
         assert_eq!(credential.account_id.as_deref(), Some("acc-1"));
         // The refresh token has no field to land in (ADR-0019 bound 1).
         assert!(!std::any::type_name::<Credential>().contains("Refresh"));
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_is_not_quoted() {
+        // ureq looks at the headers before it connects.
+        let error = fetch(&Credential { access_token: "hunter2\nx".to_string(), account_id: None })
+            .unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]
