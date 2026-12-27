@@ -155,10 +155,10 @@ What the database does hold:
 Files beside the database repeat some of this: the folder `limits` holds your plan
 and account identifier, `openrouter_publishers.json` the models you have used, and
 `tokenledger.db.pre-codex-repair.bak`, if it is there, a whole earlier copy. The app's
-web storage keeps your view choices, whether live limit checks are on and, for each
-tool, when the last one ran and what error it gave. **Decrypt** on the Overview writes
-a file beside each of Antigravity's encrypted sessions, with its identifiers, project
-folder, model names, times and token counts.
+web storage, also on your computer, keeps your view choices, whether live limit checks
+are on and, for each tool, when the last one ran and what error it gave. **Decrypt** on
+the Overview writes a file beside each of Antigravity's encrypted sessions, with its
+identifiers, project folder, model names, times and token counts.
 
 Your logs never leave the machine, and neither do your prompts, paths, token
 counts, or costs. The names of the models you have used do: to price them, the app
@@ -242,11 +242,11 @@ first start of a later version takes that out of the database, and out of
 `tokenledger.db.pre-codex-repair.bak` if that copy is there
 ([ADR-0011](docs/adr/0011-the-ledger-persists-names-never-content.md)). A plain word
 or two can stay where the stored text does not show that it came from a script, a
-search or a value. No token count changes, but some commands are now listed as
-`unknown`.
+search or a value. None of this changes a token count, but some commands are now listed
+as `unknown`.
 
 Both files are rewritten for this, so that the text does not stay behind in them.
-That takes a few seconds and, for the moment, about twice the size of the database in
+That takes a few seconds and, while it runs, about twice the size of the database in
 free space. If there is no room, the next start tries again.
 
 Your own backups and copies, and CSV files you exported, keep what they hold. If you
@@ -254,9 +254,9 @@ gave one to somebody, replace the keys that may be in it.
 
 The error text on a Limits card could also quote a sign-in, for example a GitHub token
 from your environment with a line break in it, and the app kept that text in its web
-storage. Opening the Limits tab takes it out, but traces can stay in the storage's
-files until something else is written over them. If somebody saw such an error, or got
-a copy of those files, replace the token.
+storage on your computer. Opening the Limits tab takes it out, but traces can stay in
+the storage's files until something else is written over them. If somebody saw such an
+error, or got a copy of those files, replace the token.
 
 If you had live limit checks on, they are off after this update until you enable them
 again on the Limits tab, because the question you said yes to has changed.

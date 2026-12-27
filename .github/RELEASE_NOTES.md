@@ -30,9 +30,10 @@ installs it when you press **Update**.
 
 ## Claude 5-hour reset times (optional)
 
-TokenLedger reads Claude's usage percentages from the Claude desktop app without any
-setup. That file carries no reset instant, so the 5-hour row shows `-` where the other
-rows count down. A live check can supply the reset, but the vendor rate-limits it.
+On macOS, TokenLedger reads Claude's usage percentages from the Claude desktop app
+without any setup. That file carries no reset instant, so a row shows `-` unless its
+current reset is already known. A live check can supply the reset, but the vendor
+rate-limits it.
 
 The `claude-statusline-tap` shipped beside the app is the way around that. Claude Code
 already knows its own reset times and hands them to whatever renders its status line,
